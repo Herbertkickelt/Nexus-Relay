@@ -1,0 +1,6 @@
+{
+  "name": "NexusRelay",
+  "description": "Material-3-App zur Steuerung von Online-KI-APIs und Web-KI-Oberflächen mit lokaler Room- und Keystore-Verschlüsselung.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
