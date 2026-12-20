@@ -22,6 +22,17 @@ data class WebDomDetectionResult(
 )
 
 @JsonClass(generateAdapter = true)
+data class WebTurnEvent(
+    val turnId: String = "",
+    val status: String = "",
+    val text: String = "",
+    val message: String = "",
+    val detectedInputSelector: String = "",
+    val detectedSendSelector: String = "",
+    val detectedResponseSelector: String = ""
+)
+
+@JsonClass(generateAdapter = true)
 internal data class BridgeJsonPayload(
     val ok: Boolean = false,
     val message: String = "",
@@ -36,6 +47,7 @@ object WebBridgeEngine {
 
     private val payloadAdapter = moshi.adapter(BridgeJsonPayload::class.java)
     private val domDetectionAdapter = moshi.adapter(WebDomDetectionResult::class.java)
+    private val webTurnEventAdapter = moshi.adapter(WebTurnEvent::class.java)
     private val stringAdapter = moshi.adapter(String::class.java)
 
     internal fun quoteJsString(value: String): String = stringAdapter.toJson(value)
@@ -704,6 +716,568 @@ object WebBridgeEngine {
             }
             domDetectionAdapter.fromJson(unescaped)
         }.getOrNull()
+    }
+
+    fun parseWebTurnEvent(rawJson: String?): WebTurnEvent? {
+        if (rawJson.isNullOrBlank() || rawJson == "null") return null
+        return runCatching {
+            val unescaped = if (rawJson.startsWith("\"") && rawJson.endsWith("\"")) {
+                stringAdapter.fromJson(rawJson) ?: rawJson
+            } else {
+                rawJson
+            }
+            webTurnEventAdapter.fromJson(unescaped)
+        }.getOrNull()
+    }
+
+    fun buildAutonomousTurnScript(
+        turnId: String,
+        prompt: String,
+        inputSelector: String,
+        sendButtonSelector: String,
+        responseSelector: String,
+        customSendScript: String = "",
+        customExtractScript: String = ""
+    ): String {
+        val qTurnId = quoteJsString(turnId)
+        val qPrompt = quoteJsString(prompt)
+        val qInputSel = quoteJsString(inputSelector.trim())
+        val qSendSel = quoteJsString(sendButtonSelector.trim())
+        val qRespSel = quoteJsString(responseSelector.trim())
+        val trimmedCustomSend = customSendScript.trim()
+        val trimmedCustomExtract = customExtractScript.trim()
+
+        val customSendBlock = if (trimmedCustomSend.isNotEmpty()) {
+            """
+            (function() {
+              var NEXUS_PROMPT = promptText;
+              $trimmedCustomSend
+              return true;
+            })();
+            """.trimIndent()
+        } else {
+            "false;"
+        }
+
+        val customExtractBlock = if (trimmedCustomExtract.isNotEmpty()) {
+            """
+            (function() {
+              try {
+                var out = (function() {
+                  $trimmedCustomExtract
+                })();
+                return out == null ? '' : String(out).trim();
+              } catch (e) {
+                return '';
+              }
+            })();
+            """.trimIndent()
+        } else {
+            "'';"
+        }
+
+        return """
+            (function() {
+              try {
+                $SHADOW_DOM_HELPERS
+
+                function cleanupTurn() {
+                  if (window.__nexusTurnObserver) {
+                    try { window.__nexusTurnObserver.disconnect(); } catch (e) {}
+                    window.__nexusTurnObserver = null;
+                  }
+                  if (window.__nexusMutDebounce) {
+                    clearTimeout(window.__nexusMutDebounce);
+                    window.__nexusMutDebounce = null;
+                  }
+                  if (window.__nexusTurnPoll) {
+                    clearInterval(window.__nexusTurnPoll);
+                    window.__nexusTurnPoll = null;
+                  }
+                  if (window.__nexusTurnStableTimer) {
+                    clearTimeout(window.__nexusTurnStableTimer);
+                    window.__nexusTurnStableTimer = null;
+                  }
+                  if (window.__nexusTurnHardTimeout) {
+                    clearTimeout(window.__nexusTurnHardTimeout);
+                    window.__nexusTurnHardTimeout = null;
+                  }
+                  if (window.__nexusTurnRetryTimer) {
+                    clearTimeout(window.__nexusTurnRetryTimer);
+                    window.__nexusTurnRetryTimer = null;
+                  }
+                  if (window.__nexusSendWaitTimer) {
+                    clearTimeout(window.__nexusSendWaitTimer);
+                    window.__nexusSendWaitTimer = null;
+                  }
+                }
+
+                cleanupTurn();
+
+                var turnId = $qTurnId;
+                var promptText = $qPrompt;
+                var customInputSel = $qInputSel;
+                var customSendSel = $qSendSel;
+                var customRespSel = $qRespSel;
+                window.__nexusActiveTurnId = turnId;
+                var cachedRespSelector = '';
+
+                function emitEvent(status, text, message, inSel, btnSel, outSel) {
+                  if (window.__nexusActiveTurnId !== turnId) return;
+                  var evt = {
+                    turnId: turnId,
+                    status: status,
+                    text: text || '',
+                    message: message || '',
+                    detectedInputSelector: inSel || '',
+                    detectedSendSelector: btnSel || '',
+                    detectedResponseSelector: outSel || ''
+                  };
+                  if (window.NexusBridge && window.NexusBridge.onTurnEvent) {
+                    window.NexusBridge.onTurnEvent(JSON.stringify(evt));
+                  }
+                }
+
+                function collectRoots() {
+                  var roots = [document];
+                  try {
+                    var iframes = document.querySelectorAll('iframe');
+                    for (var i = 0; i < iframes.length; i++) {
+                      try {
+                        if (iframes[i].contentDocument) roots.push(iframes[i].contentDocument);
+                      } catch (e) {}
+                    }
+                  } catch (e) {}
+                  return roots;
+                }
+
+                function queryAllEverywhere(sel) {
+                  var merged = [];
+                  if (!sel) return merged;
+                  var roots = collectRoots();
+                  for (var r = 0; r < roots.length; r++) {
+                    var found = querySelectorAllDeep(sel, roots[r]);
+                    for (var k = 0; k < found.length; k++) merged.push(found[k]);
+                  }
+                  return merged;
+                }
+
+                function buildSelector(el) {
+                  if (!el || el === document.body) return '';
+                  if (el.id && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(el.id)) return '#' + el.id;
+                  var testId = el.getAttribute && el.getAttribute('data-testid');
+                  if (testId) return '[data-testid="' + testId.replace(/"/g, '\\"') + '"]';
+                  var aria = el.getAttribute && el.getAttribute('aria-label');
+                  if (aria) return el.tagName.toLowerCase() + '[aria-label="' + aria.replace(/"/g, '\\"') + '"]';
+                  var ph = el.getAttribute && el.getAttribute('placeholder');
+                  if (ph && ph.length < 48) return el.tagName.toLowerCase() + '[placeholder="' + ph.replace(/"/g, '\\"') + '"]';
+                  var parts = [];
+                  var cur = el;
+                  var depth = 0;
+                  while (cur && cur.nodeType === 1 && cur !== document.body && depth < 3) {
+                    var part = cur.tagName.toLowerCase();
+                    if (cur.className && typeof cur.className === 'string') {
+                      var validCls = cur.className.trim().split(/\s+/).filter(function(c) {
+                        return c && /^[A-Za-z_-][A-Za-z0-9_-]*$/.test(c) && c.length < 32;
+                      }).slice(0, 2);
+                      if (validCls.length > 0) part += '.' + validCls.join('.');
+                    }
+                    parts.unshift(part);
+                    cur = cur.parentElement;
+                    depth++;
+                  }
+                  return parts.join(' > ');
+                }
+
+                function findChatInput() {
+                  if (customInputSel.length > 0) {
+                    var customList = queryAllEverywhere(customInputSel);
+                    for (var ci = 0; ci < customList.length; ci++) {
+                      var cEl = customList[ci];
+                      var cType = (cEl.getAttribute && cEl.getAttribute('type') || '').toLowerCase();
+                      if (isVisibleEl(cEl) && !cEl.disabled && !cEl.readOnly && cType !== 'password' && cType !== 'hidden') {
+                        return cEl;
+                      }
+                    }
+                  }
+                  var selectors = [
+                    'textarea:not([readonly]):not([disabled])',
+                    '[contenteditable="true"][role="textbox"]',
+                    '.ProseMirror[contenteditable="true"]',
+                    '.ql-editor[contenteditable="true"]',
+                    '[contenteditable="true"]',
+                    'div[role="textbox"]',
+                    'input[type="text"]:not([readonly]):not([disabled])',
+                    'input:not([type]):not([readonly]):not([disabled])'
+                  ];
+                  var best = null;
+                  var bestScore = -1;
+                  for (var s = 0; s < selectors.length; s++) {
+                    var nodes = queryAllEverywhere(selectors[s]);
+                    for (var n = 0; n < nodes.length; n++) {
+                      var el = nodes[n];
+                      if (!isVisibleEl(el) || el.disabled || el.readOnly) continue;
+                      var tp = (el.getAttribute && el.getAttribute('type') || '').toLowerCase();
+                      if (tp === 'password' || tp === 'email' || tp === 'hidden' || tp === 'checkbox') continue;
+                      var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 120, height: 30, top: 200 };
+                      if (rect.width < 80 || rect.height < 14) continue;
+                      var hint = ((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.id || '')).toLowerCase();
+                      var score = (rect.top || 0) + (rect.width * 0.4) - (s * 40);
+                      if (hint.indexOf('search') !== -1 && hint.indexOf('ask') === -1 && hint.indexOf('chat') === -1) score -= 500;
+                      if (hint.indexOf('prompt') !== -1 || hint.indexOf('message') !== -1 || hint.indexOf('chat') !== -1 || hint.indexOf('ask') !== -1 || hint.indexOf('nachricht') !== -1 || hint.indexOf('frage') !== -1) score += 350;
+                      if (score > bestScore) {
+                        bestScore = score;
+                        best = el;
+                      }
+                    }
+                  }
+                  return best;
+                }
+
+                function findSendButton(inputEl) {
+                  if (customSendSel.length > 0) {
+                    var customBtns = queryAllEverywhere(customSendSel);
+                    for (var cb = 0; cb < customBtns.length; cb++) {
+                      if (isVisibleEl(customBtns[cb]) && !customBtns[cb].disabled) return customBtns[cb];
+                    }
+                  }
+                  var btnSels = [
+                    'button[type="submit"]:not([disabled])',
+                    'button[data-testid*="send" i]:not([disabled])',
+                    'button[aria-label*="send" i]:not([disabled])',
+                    'button[aria-label*="senden" i]:not([disabled])',
+                    'button[aria-label*="submit" i]:not([disabled])',
+                    'button[title*="send" i]:not([disabled])',
+                    '[role="button"][aria-label*="send" i]'
+                  ];
+                  for (var i = 0; i < btnSels.length; i++) {
+                    var list = queryAllEverywhere(btnSels[i]);
+                    for (var j = 0; j < list.length; j++) {
+                      var b = list[j];
+                      var lbl = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+                      if (lbl.indexOf('menu') !== -1 || lbl.indexOf('stop') !== -1 || lbl.indexOf('attach') !== -1 || lbl.indexOf('upload') !== -1) continue;
+                      if (isVisibleEl(b) && !b.disabled) return b;
+                    }
+                  }
+                  if (inputEl) {
+                    var container = inputEl.closest ? (inputEl.closest('form') || inputEl.parentElement && inputEl.parentElement.parentElement) : inputEl.parentElement;
+                    if (container) {
+                      var localBtns = container.querySelectorAll('button:not([disabled]), [role="button"]');
+                      for (var lb = localBtns.length - 1; lb >= 0; lb--) {
+                        var candidate = localBtns[lb];
+                        var cLbl = ((candidate.innerText || '') + ' ' + (candidate.getAttribute('aria-label') || '')).toLowerCase();
+                        if (cLbl.indexOf('attach') !== -1 || cLbl.indexOf('upload') !== -1 || cLbl.indexOf('mic') !== -1 || cLbl.indexOf('image') !== -1 || cLbl.indexOf('model') !== -1 || cLbl.indexOf('close') !== -1) continue;
+                        if (isVisibleEl(candidate) && !candidate.disabled) return candidate;
+                      }
+                    }
+                  }
+                  return null;
+                }
+
+                function detectBarrier() {
+                  var pw = queryAllEverywhere('input[type="password"]');
+                  for (var i = 0; i < pw.length; i++) {
+                    if (isVisibleEl(pw[i])) return "Webseite verlangt eine Anmeldung (Passwortfeld erkannt). Bitte einmalig im Web-Tab anmelden.";
+                  }
+                  var cf = queryAllEverywhere('.cf-turnstile, iframe[src*="challenges.cloudflare"], [id*="captcha" i]');
+                  for (var c = 0; c < cf.length; c++) {
+                    if (isVisibleEl(cf[c])) return "Sicherheits-/Captcha-Prüfung erkannt. Bitte einmalig im Web-Tab bestätigen.";
+                  }
+                  return "";
+                }
+
+                var responseFallbacks = [
+                  '[data-message-author-role="assistant"]',
+                  '[data-role="assistant"]',
+                  '[data-testid*="assistant" i]',
+                  '[data-testid*="bot" i]',
+                  '[class*="assistant" i]',
+                  '[class*="bot-message" i]',
+                  '[class*="ai-message" i]',
+                  '.markdown-body',
+                  '.prose',
+                  'article'
+                ];
+
+                function isLikelyUserBubble(el) {
+                  if (!el || !el.getAttribute) return false;
+                  var role = (el.getAttribute('data-message-author-role') || el.getAttribute('data-role') || '').toLowerCase();
+                  if (role === 'user' || role === 'human') return true;
+                  var cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                  if ((cls.indexOf('user-message') !== -1 || cls.indexOf('human-message') !== -1 || cls.indexOf('self-end') !== -1) &&
+                      cls.indexOf('assistant') === -1 && cls.indexOf('bot') === -1) {
+                    return true;
+                  }
+                  return false;
+                }
+
+                function readWithSelector(sel, inputEl, returnExactSel) {
+                  if (!sel) return null;
+                  var matched = queryAllEverywhere(sel);
+                  for (var i = matched.length - 1; i >= 0; i--) {
+                    if (inputEl && matched[i].contains && matched[i].contains(inputEl)) continue;
+                    if (isLikelyUserBubble(matched[i])) continue;
+                    var txt = (matched[i].innerText || matched[i].textContent || '').trim();
+                    if (txt.length > 1) {
+                      return { text: txt, count: matched.length, selector: returnExactSel ? sel : buildSelector(matched[i]) };
+                    }
+                  }
+                  return null;
+                }
+
+                function captureResponseSnapshot(inputEl) {
+                  var customOut = $customExtractBlock;
+                  if (customOut && customOut.length > 0) {
+                    return { text: customOut, count: 1, selector: customRespSel };
+                  }
+                  if (customRespSel.length > 0) {
+                    var resCustom = readWithSelector(customRespSel, inputEl, true);
+                    if (resCustom) return resCustom;
+                  }
+                  if (cachedRespSelector.length > 0) {
+                    var resCached = readWithSelector(cachedRespSelector, inputEl, true);
+                    if (resCached) return resCached;
+                  }
+                  for (var s = 0; s < responseFallbacks.length; s++) {
+                    var resFallback = readWithSelector(responseFallbacks[s], inputEl, false);
+                    if (resFallback) {
+                      cachedRespSelector = responseFallbacks[s];
+                      return resFallback;
+                    }
+                  }
+                  return { text: '', count: 0, selector: '' };
+                }
+
+                function isGeneratingNow() {
+                  var busy = queryAllEverywhere('button[aria-label*="stop" i], button[data-testid*="stop" i], button[title*="stop" i], [aria-busy="true"], .typing-indicator, [class*="streaming" i], .animate-pulse');
+                  for (var i = 0; i < busy.length; i++) {
+                    if (isVisibleEl(busy[i])) return true;
+                  }
+                  return false;
+                }
+
+                function runWithInput(inputEl) {
+                  var baseline = captureResponseSnapshot(inputEl);
+                  var detectedInSel = buildSelector(inputEl);
+
+                  var usedCustom = $customSendBlock;
+                  if (!usedCustom) {
+                    inputEl.scrollIntoView && inputEl.scrollIntoView({ block: 'center', behavior: 'instant' });
+                    inputEl.focus();
+                    var tag = (inputEl.tagName || '').toLowerCase();
+                    if (tag === 'textarea' || tag === 'input') {
+                      var proto = tag === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                      var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                      if (desc && desc.set) {
+                        desc.set.call(inputEl, promptText);
+                      } else {
+                        inputEl.value = promptText;
+                      }
+                      inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+                      inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+                    } else {
+                      try {
+                        var range = document.createRange();
+                        range.selectNodeContents(inputEl);
+                        var sel = window.getSelection();
+                        sel.removeAllRanges();
+                        sel.addRange(range);
+                        var ok = document.execCommand && document.execCommand('insertText', false, promptText);
+                        if (!ok || (inputEl.innerText || '').trim().length === 0) {
+                          inputEl.textContent = promptText;
+                          inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, data: promptText, inputType: 'insertText' }));
+                        }
+                      } catch (ceErr) {
+                        inputEl.textContent = promptText;
+                        inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+                      }
+                    }
+                  }
+
+                  var sendTries = 0;
+                  function triggerSendAndObserve() {
+                    if (window.__nexusActiveTurnId !== turnId) return;
+                    var sendBtn = findSendButton(inputEl);
+                    if (!usedCustom && (!sendBtn || sendBtn.disabled) && sendTries < 10) {
+                      sendTries++;
+                      window.__nexusSendWaitTimer = setTimeout(triggerSendAndObserve, 90);
+                      return;
+                    }
+                    var detectedBtnSel = sendBtn ? buildSelector(sendBtn) : '';
+                    if (!usedCustom) {
+                      if (sendBtn && !sendBtn.disabled) {
+                        sendBtn.click();
+                      } else {
+                        var kd = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true });
+                        var ku = new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true });
+                        inputEl.dispatchEvent(kd);
+                        inputEl.dispatchEvent(ku);
+                        if (inputEl.form && typeof inputEl.form.requestSubmit === 'function') {
+                          inputEl.form.requestSubmit();
+                        }
+                      }
+                    }
+
+                    emitEvent('streaming', '', 'Prompt in ' + (document.title || 'Web-KI') + ' gesendet – warte auf Antwort…', detectedInSel, detectedBtnSel, baseline.selector);
+
+                    var lastStreamed = '';
+                    var lastChangeTime = Date.now();
+                    var startTime = Date.now();
+
+                    function evaluateReplyProgress() {
+                      if (window.__nexusActiveTurnId !== turnId) return;
+                      var snap = captureResponseSnapshot(inputEl);
+                      var candidate = (snap.text || '').trim();
+                      var promptTrim = promptText.trim();
+
+                      if (candidate.length > 0 && candidate === promptTrim) {
+                        candidate = '';
+                      }
+                      if (candidate.length > 0 && candidate === baseline.text && snap.count <= baseline.count) {
+                        candidate = '';
+                      }
+                      if (candidate.length > 0 && baseline.text && candidate.indexOf(baseline.text) === 0 && candidate.length > baseline.text.length + 2) {
+                        candidate = candidate.slice(baseline.text.length).trim();
+                      }
+                      if (candidate.length > 0 && candidate.indexOf(promptTrim) === 0 && candidate.length > promptTrim.length + 2) {
+                        candidate = candidate.slice(promptTrim.length).trim();
+                      }
+
+                      if (candidate.length >= 2 && candidate !== lastStreamed) {
+                        lastStreamed = candidate;
+                        lastChangeTime = Date.now();
+                        emitEvent('streaming', candidate, '', detectedInSel, detectedBtnSel, snap.selector);
+                      }
+
+                      var generating = isGeneratingNow();
+                      var quietMs = Date.now() - lastChangeTime;
+                      var totalMs = Date.now() - startTime;
+
+                      if (lastStreamed.length >= 2) {
+                        var settleDelay = generating ? 3600 : 1650;
+                        if (quietMs >= settleDelay || totalMs >= 90000) {
+                          cleanupTurn();
+                          emitEvent('completed', lastStreamed, 'Antwort vollständig empfangen.', detectedInSel, detectedBtnSel, snap.selector);
+                        }
+                      } else if (totalMs >= 45000) {
+                        cleanupTurn();
+                        emitEvent('error', '', 'Keine Antwort von der Webseite innerhalb von 45s erkannt. Prüfe optional den Web-Tab.', detectedInSel, detectedBtnSel, '');
+                      }
+                    }
+
+                    if (document.body) {
+                      var observer = new MutationObserver(function() {
+                        if (window.__nexusMutDebounce) return;
+                        window.__nexusMutDebounce = setTimeout(function() {
+                          window.__nexusMutDebounce = null;
+                          evaluateReplyProgress();
+                        }, 140);
+                      });
+                      observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+                      window.__nexusTurnObserver = observer;
+                    }
+                    window.__nexusTurnPoll = setInterval(evaluateReplyProgress, 350);
+                  }
+
+                  window.__nexusSendWaitTimer = setTimeout(triggerSendAndObserve, 80);
+                }
+
+                var attempts = 0;
+                function waitForInput() {
+                  if (window.__nexusActiveTurnId !== turnId) return;
+                  var inputEl = findChatInput();
+                  if (inputEl) {
+                    runWithInput(inputEl);
+                    return;
+                  }
+                  attempts++;
+                  if (attempts === 1 || attempts >= 16) {
+                    var barrier = detectBarrier();
+                    if (barrier) {
+                      cleanupTurn();
+                      emitEvent('blocked', '', barrier, '', '', '');
+                      return;
+                    }
+                  }
+                  if (attempts >= 16) {
+                    cleanupTurn();
+                    emitEvent('error', '', 'Kein sichtbares KI-Textfeld gefunden. Öffne einmalig Web-KI zur Selektor-Prüfung.', '', '', '');
+                    return;
+                  }
+                  window.__nexusTurnRetryTimer = setTimeout(waitForInput, 380);
+                }
+
+                waitForInput();
+                return JSON.stringify({ ok: true, message: "Autonome Web-Bridge gestartet." });
+              } catch (err) {
+                return JSON.stringify({ ok: false, message: "Web-Bridge Fehler: " + (err && err.message ? err.message : String(err)) });
+              }
+            })();
+        """.trimIndent()
+    }
+
+    fun buildStopAutonomousTurnScript(): String {
+        return """
+            (function() {
+              try {
+                $SHADOW_DOM_HELPERS
+                window.__nexusActiveTurnId = null;
+                if (window.__nexusTurnObserver) { window.__nexusTurnObserver.disconnect(); window.__nexusTurnObserver = null; }
+                if (window.__nexusMutDebounce) { clearTimeout(window.__nexusMutDebounce); window.__nexusMutDebounce = null; }
+                if (window.__nexusTurnPoll) { clearInterval(window.__nexusTurnPoll); window.__nexusTurnPoll = null; }
+                if (window.__nexusTurnStableTimer) { clearTimeout(window.__nexusTurnStableTimer); window.__nexusTurnStableTimer = null; }
+                if (window.__nexusTurnHardTimeout) { clearTimeout(window.__nexusTurnHardTimeout); window.__nexusTurnHardTimeout = null; }
+                if (window.__nexusTurnRetryTimer) { clearTimeout(window.__nexusTurnRetryTimer); window.__nexusTurnRetryTimer = null; }
+                if (window.__nexusSendWaitTimer) { clearTimeout(window.__nexusSendWaitTimer); window.__nexusSendWaitTimer = null; }
+                var roots = [document];
+                try {
+                  var iframes = document.querySelectorAll('iframe');
+                  for (var fi = 0; fi < iframes.length; fi++) {
+                    try { if (iframes[fi].contentDocument) roots.push(iframes[fi].contentDocument); } catch (e) {}
+                  }
+                } catch (e) {}
+                var stopSel = 'button[aria-label*="stop" i], button[data-testid*="stop" i], button[title*="stop" i]';
+                for (var r = 0; r < roots.length; r++) {
+                  var stopBtns = querySelectorAllDeep(stopSel, roots[r]);
+                  for (var i = 0; i < stopBtns.length; i++) {
+                    if (stopBtns[i] && isVisibleEl(stopBtns[i]) && typeof stopBtns[i].click === 'function') {
+                      stopBtns[i].click();
+                      break;
+                    }
+                  }
+                }
+                return JSON.stringify({ ok: true, message: "Autonome Anfrage gestoppt." });
+              } catch (err) {
+                return JSON.stringify({ ok: false, message: String(err) });
+              }
+            })();
+        """.trimIndent()
+    }
+
+    fun buildResetWebChatScript(): String {
+        return """
+            (function() {
+              try {
+                $SHADOW_DOM_HELPERS
+                var candidates = querySelectorAllDeep(
+                  'button[data-testid*="new" i], a[data-testid*="new" i], button[aria-label*="new chat" i], a[aria-label*="new chat" i], button[aria-label*="neuer chat" i], button[title*="new chat" i], button, a',
+                  document
+                );
+                for (var i = 0; i < candidates.length; i++) {
+                  var el = candidates[i];
+                  if (!isVisibleEl(el)) continue;
+                  var lbl = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.getAttribute('data-testid') || '')).toLowerCase().trim();
+                  if (lbl.indexOf('new chat') !== -1 || lbl.indexOf('neuer chat') !== -1 || lbl.indexOf('new-chat') !== -1 || lbl.indexOf('new thread') !== -1) {
+                    el.click();
+                    return JSON.stringify({ ok: true, message: "new_chat_clicked" });
+                  }
+                }
+                return JSON.stringify({ ok: false, message: "no_button" });
+              } catch (err) {
+                return JSON.stringify({ ok: false, message: String(err) });
+              }
+            })();
+        """.trimIndent()
     }
 
     fun parseEvaluateResult(rawJsonResult: String?): WebBridgeResult {

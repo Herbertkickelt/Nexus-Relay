@@ -17,6 +17,8 @@ class NexusApplication : Application() {
             chatDao = database.chatDao(),
             webProfileDao = database.webProfileDao(),
             userScriptDao = database.userScriptDao(),
+            catalogCacheDao = database.catalogCacheDao(),
+            probeLogDao = database.probeLogDao(),
             preferences = preferencesRepository,
             secretCipher = AndroidKeystoreCipher(),
             apiClient = OpenAiApiClient()

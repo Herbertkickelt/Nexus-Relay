@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -54,13 +55,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.UserScriptEntity
 import com.example.data.local.WebAiProfileEntity
+import com.example.security.ClipboardHelper
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.JsConsoleLogItem
 
@@ -79,9 +80,10 @@ fun JsConsoleBottomSheet(
     onDeleteUserScript: (Long) -> Unit,
     onRunDomInspector: () -> Unit,
     onClearLogs: () -> Unit,
+    onCopyFeedback: (String) -> Unit = {},
     onDismiss: () -> Unit
 ) {
-    val clipboardManager = LocalClipboardManager.current
+    val context = LocalContext.current
     var activeTab by remember { mutableIntStateOf(0) }
     var showSaveScriptDialog by remember { mutableStateOf(false) }
 
@@ -259,7 +261,20 @@ fun JsConsoleBottomSheet(
                                         )
                                     }
                                     IconButton(
-                                        onClick = { clipboardManager.setText(AnnotatedString(item.text)) },
+                                        onClick = {
+                                            val copyRes = ClipboardHelper.copyText(
+                                                context = context,
+                                                label = "NexusRelay JS-Log",
+                                                text = item.text,
+                                                isSensitive = false
+                                            )
+                                            onCopyFeedback(
+                                                copyRes.fold(
+                                                    onSuccess = { "Log-Eintrag kopiert." },
+                                                    onFailure = { it.message ?: "Log-Eintrag zu groß für Zwischenablage." }
+                                                )
+                                            )
+                                        },
                                         modifier = Modifier.minimumInteractiveComponentSize()
                                     ) {
                                         Icon(
@@ -425,7 +440,13 @@ private fun SaveUserScriptDialog(
                     maxLines = 5,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable { runOnLoad = !runOnLoad }
+                ) {
                     Checkbox(checked = runOnLoad, onCheckedChange = { runOnLoad = it })
                     Text("Automatisch bei Seitenende ausführen", style = MaterialTheme.typography.bodySmall)
                 }
@@ -562,23 +583,53 @@ fun WebProfileConfigDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable { jsEnabled = !jsEnabled }
+                ) {
                     Checkbox(checked = jsEnabled, onCheckedChange = { jsEnabled = it })
                     Text("JavaScript in WebView aktivieren", style = MaterialTheme.typography.bodySmall)
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable { autoWatch = !autoWatch }
+                ) {
                     Checkbox(checked = autoWatch, onCheckedChange = { autoWatch = it })
                     Text("Auto-Watch (MutationObserver)", style = MaterialTheme.typography.bodySmall)
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable { incognito = !incognito }
+                ) {
                     Checkbox(checked = incognito, onCheckedChange = { incognito = it })
                     Text("Standardmäßig im Inkognito-Modus öffnen", style = MaterialTheme.typography.bodySmall)
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable { desktopUa = !desktopUa }
+                ) {
                     Checkbox(checked = desktopUa, onCheckedChange = { desktopUa = it })
                     Text("Desktop-Browser-Kennung senden", style = MaterialTheme.typography.bodySmall)
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable { allowHttp = !allowHttp }
+                ) {
                     Checkbox(checked = allowHttp, onCheckedChange = { allowHttp = it })
                     Text("Lokales HTTP erlauben (Termux/LAN)", style = MaterialTheme.typography.bodySmall)
                 }

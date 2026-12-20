@@ -18,6 +18,16 @@ object UrlValidator {
         if (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "10.0.2.2" || host == "0.0.0.0") {
             return true
         }
+        if (host.contains(':')) {
+            val normalizedIpv6 = host.substringBefore('%')
+            if (normalizedIpv6 == "::1" || normalizedIpv6 == "::") return true
+            if (normalizedIpv6.startsWith("fe80:") ||
+                normalizedIpv6.startsWith("fc") ||
+                normalizedIpv6.startsWith("fd")
+            ) {
+                return true
+            }
+        }
         if (host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".home")) {
             return true
         }
@@ -39,6 +49,9 @@ object UrlValidator {
         if (trimmed.isEmpty()) {
             return UrlValidationResult.Invalid("Bitte eine Basis-URL angeben.")
         }
+        if (trimmed.any { it.isISOControl() || it.isWhitespace() }) {
+            return UrlValidationResult.Invalid("URL darf keine Leer- oder Steuerzeichen enthalten.")
+        }
 
         val schemeCheck = trimmed.substringBefore(":", missingDelimiterValue = "").lowercase()
         if (schemeCheck in blockedSchemes) {
@@ -49,6 +62,9 @@ object UrlValidator {
         val parsed = withScheme.toHttpUrlOrNull()
             ?: return UrlValidationResult.Invalid("Ungültige URL-Syntax.")
 
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+            return UrlValidationResult.Invalid("Eingebettete Zugangsdaten in der URL sind nicht erlaubt.")
+        }
         if (parsed.host.isBlank()) {
             return UrlValidationResult.Invalid("Kein gültiger Hostname gefunden.")
         }
@@ -79,6 +95,9 @@ object UrlValidator {
         if (trimmed.isEmpty()) {
             return UrlValidationResult.Invalid("Bitte eine Web-URL eingeben.")
         }
+        if (trimmed.any { it.isISOControl() || it.isWhitespace() }) {
+            return UrlValidationResult.Invalid("Web-URL darf keine Leer- oder Steuerzeichen enthalten.")
+        }
 
         val lower = trimmed.lowercase()
         val schemePrefix = lower.substringBefore(":", missingDelimiterValue = "")
@@ -89,6 +108,10 @@ object UrlValidator {
         val candidate = if (trimmed.contains("://")) trimmed else "https://$trimmed"
         val uri = runCatching { URI(candidate) }.getOrNull()
             ?: return UrlValidationResult.Invalid("Ungültige Webadresse.")
+
+        if (!uri.userInfo.isNullOrEmpty()) {
+            return UrlValidationResult.Invalid("Eingebettete Zugangsdaten in der Web-URL sind blockiert.")
+        }
 
         val scheme = uri.scheme?.lowercase() ?: ""
         val host = uri.host ?: ""
@@ -139,7 +162,7 @@ object UrlValidator {
         if (candidateHost.isNullOrBlank() || expectedHost.isNullOrBlank()) return false
         val c = candidateHost.lowercase().removePrefix("www.")
         val e = expectedHost.lowercase().removePrefix("www.")
-        return c == e || c.endsWith(".$e") || e.endsWith(".$c")
+        return c == e || c.endsWith(".$e")
     }
 
     fun isBridgeCallbackAllowed(

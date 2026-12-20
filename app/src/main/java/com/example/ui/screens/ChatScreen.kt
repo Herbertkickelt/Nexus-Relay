@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -32,12 +33,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,16 +49,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.local.ChatMessageEntity
+import com.example.data.preferences.AppPreferencesRepository
+import com.example.security.ClipboardHelper
 import com.example.ui.viewmodel.ChatViewModel
 import kotlinx.coroutines.launch
 
@@ -69,18 +73,25 @@ fun ChatScreen(
     modifier: Modifier = Modifier
 ) {
     val providers by viewModel.providers.collectAsStateWithLifecycle()
+    val webProfiles by viewModel.webProfiles.collectAsStateWithLifecycle()
+    val chatTargetMode by viewModel.chatTargetMode.collectAsStateWithLifecycle()
     val sessions by viewModel.sessions.collectAsStateWithLifecycle()
     val sessionSearchQuery by viewModel.sessionSearchQuery.collectAsStateWithLifecycle()
     val selectedSessionId by viewModel.selectedSessionId.collectAsStateWithLifecycle()
     val activeProvider by viewModel.activeProvider.collectAsStateWithLifecycle()
+    val activeWebProfile by viewModel.activeWebProfile.collectAsStateWithLifecycle()
+    val headlessState by viewModel.headlessState.collectAsStateWithLifecycle()
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val estimatedTokens by viewModel.estimatedContextTokens.collectAsStateWithLifecycle()
     val streamingContent by viewModel.streamingContent.collectAsStateWithLifecycle()
+    val streamingPhaseHint by viewModel.streamingPhaseHint.collectAsStateWithLifecycle()
     val isStreaming by viewModel.isStreaming.collectAsStateWithLifecycle()
     val promptInput by viewModel.promptInput.collectAsStateWithLifecycle()
     val statusFeedback by viewModel.statusFeedback.collectAsStateWithLifecycle()
+    val needsLoginMessageIds by viewModel.needsLoginMessageIds.collectAsStateWithLifecycle()
 
-    val clipboardManager = LocalClipboardManager.current
+    val isHeadlessWebMode = chatTargetMode == AppPreferencesRepository.MODE_WEB_HEADLESS
+
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showSessionSheet by remember { mutableStateOf(false) }
@@ -133,12 +144,19 @@ fun ChatScreen(
                 ChatTopHeader(
                     providers = providers,
                     activeProvider = activeProvider,
+                    webProfiles = webProfiles,
+                    activeWebProfile = activeWebProfile,
+                    isHeadlessWebMode = isHeadlessWebMode,
+                    headlessState = headlessState,
                     estimatedTokens = estimatedTokens,
                     showHistoryButton = !showSidePane,
                     hasMessages = messages.isNotEmpty(),
                     onOpenHistory = { showSessionSheet = true },
                     onNewChat = viewModel::startNewChat,
                     onSelectProvider = viewModel::selectProvider,
+                    onSelectWebProfile = viewModel::selectHeadlessWebProfile,
+                    onReloadHeadlessWeb = viewModel::reloadHeadlessWebProfile,
+                    onOpenWebControl = onOpenWebControl,
                     onExportMarkdown = {
                         scope.launch {
                             val md = viewModel.exportCurrentSessionMarkdown()
@@ -161,6 +179,8 @@ fun ChatScreen(
                 if (messages.isEmpty() && !isStreaming) {
                     ChatEmptyState(
                         activeProvider = activeProvider,
+                        activeWebProfile = activeWebProfile,
+                        isHeadlessWebMode = isHeadlessWebMode,
                         onQuickPrompt = viewModel::updatePromptInput,
                         onOpenCatalog = onOpenCatalog,
                         onOpenWebControl = onOpenWebControl,
@@ -171,47 +191,125 @@ fun ChatScreen(
                     )
                 } else {
                     val listState = rememberLazyListState()
-                    LaunchedEffect(messages.size, streamingContent.length) {
+                    val isNearBottom by remember {
+                        derivedStateOf {
+                            val info = listState.layoutInfo
+                            val total = info.totalItemsCount
+                            if (total == 0) true
+                            else {
+                                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+                                lastVisible >= total - 2
+                            }
+                        }
+                    }
+
+                    LaunchedEffect(messages.size) {
                         val target = (messages.size + if (isStreaming) 1 else 0) - 1
-                        if (target >= 0) {
+                        if (target >= 0 && isNearBottom) {
                             listState.animateScrollToItem(target)
                         }
                     }
 
-                    LazyColumn(
-                        state = listState,
+                    LaunchedEffect(streamingContent.length) {
+                        if (isStreaming && isNearBottom) {
+                            val target = messages.size
+                            if (target >= 0) {
+                                listState.scrollToItem(target)
+                            }
+                        }
+                    }
+
+                    Box(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                            .fillMaxWidth()
                     ) {
-                        items(messages, key = { it.id }) { msg ->
-                            ChatMessageBubble(
-                                message = msg,
-                                isStreaming = isStreaming,
-                                onCopy = {
-                                    clipboardManager.setText(AnnotatedString(msg.content))
-                                    scope.launch {
-                                        snackbarHostState.showSnackbar("Text in Zwischenablage kopiert.")
-                                    }
-                                },
-                                onCodeCopied = {
-                                    scope.launch {
-                                        snackbarHostState.showSnackbar("Codeblock kopiert.")
-                                    }
-                                },
-                                onRetry = { viewModel.retryLastError(msg.id) },
-                                onRegenerate = { viewModel.regenerateAssistantMessage(msg.id) },
-                                onEditPrompt = { editingMessage = msg }
-                            )
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(messages, key = { it.id }) { msg ->
+                                val needsWebLoginAction = msg.isError && (
+                                    msg.id in needsLoginMessageIds ||
+                                        msg.content.contains("Web-Tab", ignoreCase = true) ||
+                                        msg.content.contains("Anmeldung", ignoreCase = true)
+                                    )
+                                ChatMessageBubble(
+                                    message = msg,
+                                    isStreaming = isStreaming,
+                                    needsWebLoginAction = needsWebLoginAction,
+                                    onCopy = {
+                                        val result = ClipboardHelper.copyText(
+                                            context = context,
+                                            label = "NexusRelay Chat",
+                                            text = msg.content,
+                                            isSensitive = false
+                                        )
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar(
+                                                result.fold(
+                                                    onSuccess = { "Text in Zwischenablage kopiert." },
+                                                    onFailure = { it.message ?: "Kopieren fehlgeschlagen." }
+                                                )
+                                            )
+                                        }
+                                    },
+                                    onCodeCopied = {
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar("Codeblock kopiert.")
+                                        }
+                                    },
+                                    onCodeCopyFailed = { err ->
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar(err)
+                                        }
+                                    },
+                                    onRetry = { viewModel.retryLastError(msg.id) },
+                                    onRegenerate = { viewModel.regenerateAssistantMessage(msg.id) },
+                                    onEditPrompt = { editingMessage = msg },
+                                    onOpenWebControl = onOpenWebControl
+                                )
+                            }
+
+                            if (isStreaming) {
+                                item(key = "streaming_bubble") {
+                                    StreamingMessageBubble(
+                                        content = streamingContent,
+                                        modelLabel = if (isHeadlessWebMode) {
+                                            "${activeWebProfile?.name ?: "Web-KI"} (Web-JS)"
+                                        } else {
+                                            activeProvider?.modelId ?: "KI"
+                                        },
+                                        phaseHint = streamingPhaseHint
+                                    )
+                                }
+                            }
                         }
 
-                        if (isStreaming) {
-                            item(key = "streaming_bubble") {
-                                StreamingMessageBubble(
-                                    content = streamingContent,
-                                    modelLabel = activeProvider?.modelId ?: "KI"
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = !isNearBottom && (messages.isNotEmpty() || isStreaming),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(12.dp)
+                        ) {
+                            SmallFloatingActionButton(
+                                onClick = {
+                                    scope.launch {
+                                        val target = (messages.size + if (isStreaming) 1 else 0) - 1
+                                        if (target >= 0) listState.animateScrollToItem(target)
+                                    }
+                                },
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("chat_scroll_bottom_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardArrowDown,
+                                    contentDescription = "Zum Ende scrollen"
                                 )
                             }
                         }
@@ -222,7 +320,11 @@ fun ChatScreen(
                     value = promptInput,
                     onValueChange = viewModel::updatePromptInput,
                     isStreaming = isStreaming,
-                    activeProviderName = activeProvider?.name,
+                    targetLabel = if (isHeadlessWebMode) {
+                        activeWebProfile?.name?.let { "$it (unsichtbare Web-KI)" }
+                    } else {
+                        activeProvider?.name
+                    },
                     onSend = viewModel::sendMessage,
                     onStop = viewModel::stopStreaming
                 )
@@ -327,7 +429,7 @@ private fun ChatInputBar(
     value: String,
     onValueChange: (String) -> Unit,
     isStreaming: Boolean,
-    activeProviderName: String?,
+    targetLabel: String?,
     onSend: () -> Unit,
     onStop: () -> Unit
 ) {
@@ -350,7 +452,7 @@ private fun ChatInputBar(
                     onValueChange = onValueChange,
                     placeholder = {
                         Text(
-                            text = activeProviderName?.let { "Nachricht an $it…" }
+                            text = targetLabel?.let { "Nachricht an $it…" }
                                 ?: "Nachricht eingeben…",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis

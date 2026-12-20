@@ -15,6 +15,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -33,6 +34,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -50,6 +52,8 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.AiProviderEntity
 import com.example.data.local.WebAiProfileEntity
+import com.example.security.UrlValidationResult
+import com.example.security.UrlValidator
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import kotlin.math.roundToInt
 
@@ -90,6 +94,9 @@ fun ProviderEditorDialog(
     var allowLocalHttp by remember(initialProvider) { mutableStateOf(initialProvider?.allowLocalHttp ?: false) }
     var apiKey by remember(initialProvider) { mutableStateOf("") }
     var showApiKey by remember { mutableStateOf(false) }
+    var nameError by remember(initialProvider) { mutableStateOf<String?>(null) }
+    var urlError by remember(initialProvider) { mutableStateOf<String?>(null) }
+    var modelError by remember(initialProvider) { mutableStateOf<String?>(null) }
 
     val hasExistingKey = !initialProvider?.encryptedApiKey.isNullOrBlank()
     val dialects = listOf(
@@ -129,9 +136,14 @@ fun ProviderEditorDialog(
 
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it },
+                    onValueChange = {
+                        name = it
+                        if (nameError != null) nameError = null
+                    },
                     label = { Text("Name") },
                     placeholder = { Text("z. B. Venice AI / Ollama Termux") },
+                    isError = nameError != null,
+                    supportingText = nameError?.let { msg -> { Text(msg) } },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -139,7 +151,10 @@ fun ProviderEditorDialog(
                 )
                 OutlinedTextField(
                     value = baseUrl,
-                    onValueChange = { baseUrl = it },
+                    onValueChange = {
+                        baseUrl = it
+                        if (urlError != null) urlError = null
+                    },
                     label = { Text("Basis-URL ($apiDialect)") },
                     placeholder = {
                         Text(
@@ -150,6 +165,8 @@ fun ProviderEditorDialog(
                             }
                         )
                     },
+                    isError = urlError != null,
+                    supportingText = urlError?.let { msg -> { Text(msg) } },
                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                     singleLine = true,
                     modifier = Modifier
@@ -158,9 +175,14 @@ fun ProviderEditorDialog(
                 )
                 OutlinedTextField(
                     value = modelId,
-                    onValueChange = { modelId = it },
+                    onValueChange = {
+                        modelId = it
+                        if (modelError != null) modelError = null
+                    },
                     label = { Text("Modell-ID") },
                     placeholder = { Text("z. B. venice-uncensored / llama3.2") },
+                    isError = modelError != null,
+                    supportingText = modelError?.let { msg -> { Text(msg) } },
                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                     singleLine = true,
                     modifier = Modifier
@@ -178,7 +200,10 @@ fun ProviderEditorDialog(
                     },
                     visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
-                        IconButton(onClick = { showApiKey = !showApiKey }) {
+                        IconButton(
+                            onClick = { showApiKey = !showApiKey },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
                             Icon(
                                 imageVector = if (showApiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
                                 contentDescription = stringResource(R.string.cd_toggle_visibility)
@@ -190,7 +215,7 @@ fun ProviderEditorDialog(
                         .fillMaxWidth()
                         .testTag("provider_apikey_input")
                 )
-                if (hasExistingKey && initialProvider != null) {
+                if (hasExistingKey) {
                     TextButton(
                         onClick = {
                             onClearKey(initialProvider.id)
@@ -254,10 +279,22 @@ fun ProviderEditorDialog(
                             .testTag("provider_context_budget_input")
                     )
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable {
+                            allowLocalHttp = !allowLocalHttp
+                            if (urlError != null) urlError = null
+                        }
+                ) {
                     Checkbox(
                         checked = allowLocalHttp,
-                        onCheckedChange = { allowLocalHttp = it },
+                        onCheckedChange = {
+                            allowLocalHttp = it
+                            if (urlError != null) urlError = null
+                        },
                         modifier = Modifier.testTag("provider_http_checkbox")
                     )
                     Text(
@@ -270,23 +307,33 @@ fun ProviderEditorDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val tokens = maxTokensText.toIntOrNull()?.coerceIn(128, 32768) ?: 2048
-                    val budget = contextBudgetText.toIntOrNull()?.coerceIn(512, 128000) ?: 6000
-                    val ok = onSave(
-                        initialProvider?.id,
-                        name,
-                        baseUrl,
-                        modelId,
-                        systemPrompt,
-                        temperature,
-                        tokens,
-                        allowLocalHttp,
-                        apiKey,
-                        apiDialect,
-                        topP,
-                        budget
-                    )
-                    if (ok) onDismiss()
+                    val trimmedName = name.trim()
+                    val trimmedModel = modelId.trim()
+                    val urlValidation = UrlValidator.validateApiBaseUrl(baseUrl, allowLocalHttp)
+
+                    nameError = if (trimmedName.isEmpty()) "Bitte einen Namen angeben." else null
+                    modelError = if (trimmedModel.isEmpty()) "Bitte eine Modell-ID angeben." else null
+                    urlError = (urlValidation as? UrlValidationResult.Invalid)?.errorMessage
+
+                    if (nameError == null && modelError == null && urlValidation is UrlValidationResult.Valid) {
+                        val tokens = maxTokensText.toIntOrNull()?.coerceIn(128, 32768) ?: 2048
+                        val budget = contextBudgetText.toIntOrNull()?.coerceIn(512, 128000) ?: 6000
+                        val ok = onSave(
+                            initialProvider?.id,
+                            trimmedName,
+                            urlValidation.normalizedUrl,
+                            trimmedModel,
+                            systemPrompt,
+                            temperature,
+                            tokens,
+                            allowLocalHttp,
+                            apiKey,
+                            apiDialect,
+                            topP,
+                            budget
+                        )
+                        if (ok) onDismiss()
+                    }
                 },
                 modifier = Modifier.testTag("save_provider_button")
             ) {
@@ -325,6 +372,8 @@ fun WebProfileEditorDialog(
     var desktopUa by remember(initialProfile) { mutableStateOf(initialProfile?.useDesktopUserAgent ?: false) }
     var allowHttp by remember(initialProfile) { mutableStateOf(initialProfile?.allowLocalHttp ?: false) }
     var incognitoMode by remember(initialProfile) { mutableStateOf(initialProfile?.incognitoMode ?: false) }
+    var nameError by remember(initialProfile) { mutableStateOf<String?>(null) }
+    var urlError by remember(initialProfile) { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -340,8 +389,13 @@ fun WebProfileEditorDialog(
             ) {
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it },
+                    onValueChange = {
+                        name = it
+                        if (nameError != null) nameError = null
+                    },
                     label = { Text("Profilname") },
+                    isError = nameError != null,
+                    supportingText = nameError?.let { msg -> { Text(msg) } },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -349,9 +403,14 @@ fun WebProfileEditorDialog(
                 )
                 OutlinedTextField(
                     value = url,
-                    onValueChange = { url = it },
+                    onValueChange = {
+                        url = it
+                        if (urlError != null) urlError = null
+                    },
                     label = { Text("Web-URL") },
                     placeholder = { Text("https://venice.ai/chat") },
+                    isError = urlError != null,
+                    supportingText = urlError?.let { msg -> { Text(msg) } },
                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                     singleLine = true,
                     modifier = Modifier
@@ -379,15 +438,42 @@ fun WebProfileEditorDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable { desktopUa = !desktopUa }
+                ) {
                     Checkbox(checked = desktopUa, onCheckedChange = { desktopUa = it })
                     Text("Desktop-User-Agent verwenden", style = MaterialTheme.typography.bodySmall)
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = allowHttp, onCheckedChange = { allowHttp = it })
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable {
+                            allowHttp = !allowHttp
+                            if (urlError != null) urlError = null
+                        }
+                ) {
+                    Checkbox(
+                        checked = allowHttp,
+                        onCheckedChange = {
+                            allowHttp = it
+                            if (urlError != null) urlError = null
+                        }
+                    )
                     Text("Lokales HTTP erlauben (localhost / LAN)", style = MaterialTheme.typography.bodySmall)
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clickable { incognitoMode = !incognitoMode }
+                ) {
                     Checkbox(
                         checked = incognitoMode,
                         onCheckedChange = { incognitoMode = it },
@@ -400,18 +486,25 @@ fun WebProfileEditorDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val ok = onSave(
-                        initialProfile?.id,
-                        name,
-                        url,
-                        inputSel,
-                        btnSel,
-                        respSel,
-                        desktopUa,
-                        allowHttp,
-                        incognitoMode
-                    )
-                    if (ok) onDismiss()
+                    val trimmedName = name.trim()
+                    val urlValidation = UrlValidator.validateWebUrl(url, allowHttp)
+                    nameError = if (trimmedName.isEmpty()) "Bitte einen Profilnamen angeben." else null
+                    urlError = (urlValidation as? UrlValidationResult.Invalid)?.errorMessage
+
+                    if (nameError == null && urlValidation is UrlValidationResult.Valid) {
+                        val ok = onSave(
+                            initialProfile?.id,
+                            trimmedName,
+                            urlValidation.normalizedUrl,
+                            inputSel,
+                            btnSel,
+                            respSel,
+                            desktopUa,
+                            allowHttp,
+                            incognitoMode
+                        )
+                        if (ok) onDismiss()
+                    }
                 },
                 modifier = Modifier.testTag("save_web_profile_button")
             ) {
@@ -434,9 +527,10 @@ fun DiscoveredModelsDialog(
     onDismiss: () -> Unit
 ) {
     var filter by remember { mutableStateOf("") }
-    val filtered = remember(models, filter) {
-        if (filter.isBlank()) models
-        else models.filter { it.contains(filter, ignoreCase = true) }
+    val uniqueModels = remember(models) { models.distinct() }
+    val filtered = remember(uniqueModels, filter) {
+        if (filter.isBlank()) uniqueModels
+        else uniqueModels.filter { it.contains(filter, ignoreCase = true) }
     }
 
     AlertDialog(
@@ -448,6 +542,16 @@ fun DiscoveredModelsDialog(
                     value = filter,
                     onValueChange = { filter = it },
                     placeholder = { Text("Modell filtern…") },
+                    trailingIcon = if (filter.isNotEmpty()) {
+                        {
+                            IconButton(
+                                onClick = { filter = "" },
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Icon(Icons.Default.Clear, contentDescription = "Filter zurücksetzen")
+                            }
+                        }
+                    } else null,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )

@@ -1,7 +1,5 @@
 package com.example.ui
 
-import android.webkit.CookieManager
-import android.webkit.WebStorage
 import android.webkit.WebView
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -34,12 +32,18 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
@@ -47,6 +51,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.R
+import com.example.data.preferences.AppPreferencesRepository
 import com.example.data.repository.NexusRepository
 import com.example.ui.screens.CatalogScreen
 import com.example.ui.screens.ChatScreen
@@ -56,6 +61,8 @@ import com.example.ui.viewmodel.CatalogViewModel
 import com.example.ui.viewmodel.ChatViewModel
 import com.example.ui.viewmodel.VaultViewModel
 import com.example.ui.viewmodel.WebControllerViewModel
+import com.example.web.HeadlessWebViewHost
+import com.example.web.WebProfileHelper
 
 private const val ROUTE_CHATS = "chats"
 private const val ROUTE_CATALOG = "catalog"
@@ -82,6 +89,31 @@ fun NexusRelayApp(repository: NexusRepository) {
     val webViewModel: WebControllerViewModel = viewModel(factory = WebControllerViewModel.Factory(repository))
     val vaultViewModel: VaultViewModel = viewModel(factory = VaultViewModel.Factory(repository))
 
+    val chatTargetMode by chatViewModel.chatTargetMode.collectAsStateWithLifecycle()
+    val headlessProfile by chatViewModel.activeWebProfile.collectAsStateWithLifecycle()
+    val thirdPartyCookiesAllowed by chatViewModel.thirdPartyCookiesAllowed.collectAsStateWithLifecycle()
+    val webTabs by webViewModel.tabs.collectAsStateWithLifecycle()
+    var headlessActivated by remember { mutableStateOf(false) }
+
+    LaunchedEffect(chatTargetMode) {
+        if (chatTargetMode == AppPreferencesRepository.MODE_WEB_HEADLESS) {
+            headlessActivated = true
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, vaultViewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                vaultViewModel.lockVaultIfEnabled()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     // Persistent WebView instances survive bottom-tab / rail switches
     val webViewPool = remember { mutableStateMapOf<String, WebView>() }
 
@@ -89,12 +121,13 @@ fun NexusRelayApp(repository: NexusRepository) {
         webViewModel.closedTabEvents.collect { event ->
             val closedView = webViewPool.remove(event.tabId)
             if (event.wasIncognito) {
-                closedView?.clearCache(true)
-                closedView?.clearHistory()
-                closedView?.clearFormData()
-                CookieManager.getInstance().removeAllCookies(null)
-                CookieManager.getInstance().flush()
-                WebStorage.getInstance().deleteAllData()
+                val hasStandardWebViews = webViewModel.tabs.value.any { !it.isIncognito } ||
+                    (headlessActivated && headlessProfile?.incognitoMode == false)
+                WebProfileHelper.cleanupIncognitoSession(
+                    webView = closedView,
+                    profileName = "Incognito_${event.tabId}",
+                    hasActiveStandardWebViews = hasStandardWebViews
+                )
             }
             closedView?.removeJavascriptInterface("NexusBridge")
             closedView?.stopLoading()
@@ -210,6 +243,21 @@ fun NexusRelayApp(repository: NexusRepository) {
                 }
 
                 Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    val profile = headlessProfile
+                    if (headlessActivated && profile != null) {
+                        HeadlessWebViewHost(
+                            coordinator = chatViewModel.headlessCoordinator,
+                            profileId = profile.id,
+                            targetUrl = profile.url,
+                            thirdPartyCookiesAllowed = thirdPartyCookiesAllowed,
+                            useDesktopUa = profile.useDesktopUserAgent,
+                            incognitoMode = profile.incognitoMode,
+                            allowLocalHttp = profile.allowLocalHttp,
+                            javaScriptEnabled = profile.javaScriptEnabled,
+                            hasActiveStandardWebViews = webTabs.any { !it.isIncognito }
+                        )
+                    }
+
                     NavHost(
                         navController = navController,
                         startDestination = ROUTE_CHATS

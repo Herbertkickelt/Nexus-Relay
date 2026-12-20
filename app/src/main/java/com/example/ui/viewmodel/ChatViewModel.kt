@@ -6,10 +6,15 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.local.AiProviderEntity
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatSessionEntity
+import com.example.data.local.WebAiProfileEntity
+import com.example.data.preferences.AppPreferencesRepository
 import com.example.data.remote.ApiStreamEvent
 import com.example.data.remote.OpenAiApiClient
 import com.example.data.repository.NexusRepository
 import com.example.security.DecryptStatus
+import com.example.web.HeadlessTurnUpdate
+import com.example.web.HeadlessWebBridgeCoordinator
+import com.example.web.HeadlessWebState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -29,6 +34,15 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
     val providers: StateFlow<List<AiProviderEntity>> = repository.providers
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val webProfiles: StateFlow<List<WebAiProfileEntity>> = repository.webProfiles
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val chatTargetMode: StateFlow<String> = repository.chatTargetMode
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppPreferencesRepository.MODE_API)
+
+    val thirdPartyCookiesAllowed: StateFlow<Boolean> = repository.thirdPartyCookiesAllowed
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
     private val _sessionSearchQuery = MutableStateFlow("")
     val sessionSearchQuery: StateFlow<String> = _sessionSearchQuery.asStateFlow()
 
@@ -39,6 +53,13 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
     val activeProvider: StateFlow<AiProviderEntity?> = combine(
         repository.providers,
         repository.activeProviderId
+    ) { list, activeId ->
+        list.firstOrNull { it.id == activeId } ?: list.firstOrNull()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val activeWebProfile: StateFlow<WebAiProfileEntity?> = combine(
+        repository.webProfiles,
+        repository.activeWebProfileId
     ) { list, activeId ->
         list.firstOrNull { it.id == activeId } ?: list.firstOrNull()
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
@@ -69,8 +90,14 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
         msgTokens + sysTokens
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
+    val headlessCoordinator = HeadlessWebBridgeCoordinator(repository, viewModelScope)
+    val headlessState: StateFlow<HeadlessWebState> = headlessCoordinator.state
+
     private val _streamingContent = MutableStateFlow("")
     val streamingContent: StateFlow<String> = _streamingContent.asStateFlow()
+
+    private val _streamingPhaseHint = MutableStateFlow<String?>(null)
+    val streamingPhaseHint: StateFlow<String?> = _streamingPhaseHint.asStateFlow()
 
     private val _isStreaming = MutableStateFlow(false)
     val isStreaming: StateFlow<Boolean> = _isStreaming.asStateFlow()
@@ -81,8 +108,16 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
     private val _statusFeedback = MutableStateFlow<String?>(null)
     val statusFeedback: StateFlow<String?> = _statusFeedback.asStateFlow()
 
+    private val _needsLoginMessageIds = MutableStateFlow<Set<Long>>(emptySet())
+    val needsLoginMessageIds: StateFlow<Set<Long>> = _needsLoginMessageIds.asStateFlow()
+
     private var streamJob: Job? = null
     private var draftSaveJob: Job? = null
+
+    private var activeHeadlessSessionId: Long? = null
+    private var activeHeadlessTurnId: String? = null
+    private var activeHeadlessReplaceMessageId: Long? = null
+    private var activeHeadlessProfileName: String = ""
 
     init {
         viewModelScope.launch {
@@ -94,11 +129,105 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
                     val nextId = sessionList.firstOrNull()?.id
                     _selectedSessionId.value = nextId
                     if (nextId != null) {
-                        _promptInput.value = repository.getSessionById(nextId)?.draftPrompt.orEmpty()
+                        val loaded = repository.getSessionById(nextId)
+                        if (_selectedSessionId.value == nextId) {
+                            _promptInput.value = loaded?.draftPrompt.orEmpty()
+                        }
+                    } else {
+                        _promptInput.value = ""
                     }
                 }
             }
         }
+
+        // Preload invisible background WebView automatically whenever Web-Headless chat mode is active
+        viewModelScope.launch {
+            combine(chatTargetMode, activeWebProfile) { mode, profile ->
+                mode to profile
+            }.collect { (mode, profile) ->
+                if (mode == AppPreferencesRepository.MODE_WEB_HEADLESS && profile != null) {
+                    headlessCoordinator.ensureProfileLoaded(profile)
+                }
+            }
+        }
+
+        // Collect real-time JS streaming & completion events from the invisible background WebView
+        viewModelScope.launch {
+            headlessCoordinator.turnUpdates.collect { update ->
+                if (update.turnId != activeHeadlessTurnId) return@collect
+                val sessionId = activeHeadlessSessionId ?: return@collect
+                val replaceId = activeHeadlessReplaceMessageId
+                val label = "${activeHeadlessProfileName.ifBlank { "Web-KI" }} (Web-JS)"
+
+                when (update) {
+                    is HeadlessTurnUpdate.Status -> {
+                        _streamingPhaseHint.value = update.message
+                    }
+                    is HeadlessTurnUpdate.Streaming -> {
+                        _streamingPhaseHint.value = null
+                        _streamingContent.value = update.fullTextSoFar
+                    }
+                    is HeadlessTurnUpdate.Completed -> {
+                        clearHeadlessTracking()
+                        if (replaceId != null) {
+                            repository.updateMessageContent(
+                                messageId = replaceId,
+                                sessionId = sessionId,
+                                newContent = update.finalText,
+                                sourceLabel = label,
+                                isError = false
+                            )
+                            _needsLoginMessageIds.value = _needsLoginMessageIds.value - replaceId
+                        } else {
+                            repository.addAssistantMessage(
+                                sessionId = sessionId,
+                                content = update.finalText,
+                                sourceLabel = label,
+                                isError = false
+                            )
+                        }
+                        _streamingContent.value = ""
+                        _streamingPhaseHint.value = null
+                        _isStreaming.value = false
+                    }
+                    is HeadlessTurnUpdate.Failed -> {
+                        clearHeadlessTracking()
+                        val targetMsgId = if (replaceId != null) {
+                            repository.updateMessageContent(
+                                messageId = replaceId,
+                                sessionId = sessionId,
+                                newContent = update.message,
+                                sourceLabel = label,
+                                isError = true
+                            )
+                            replaceId
+                        } else {
+                            repository.addAssistantMessage(
+                                sessionId = sessionId,
+                                content = update.message,
+                                sourceLabel = label,
+                                isError = true
+                            )
+                        }
+                        if (update.needsManualLogin) {
+                            _needsLoginMessageIds.value = _needsLoginMessageIds.value + targetMsgId
+                            _statusFeedback.value = update.message
+                        } else {
+                            _needsLoginMessageIds.value = _needsLoginMessageIds.value - targetMsgId
+                        }
+                        _streamingContent.value = ""
+                        _streamingPhaseHint.value = null
+                        _isStreaming.value = false
+                    }
+                }
+            }
+        }
+    }
+
+    private fun clearHeadlessTracking() {
+        activeHeadlessTurnId = null
+        activeHeadlessSessionId = null
+        activeHeadlessReplaceMessageId = null
     }
 
     fun updateSessionSearchQuery(query: String) {
@@ -120,31 +249,40 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
     }
 
     fun selectSession(sessionId: Long) {
-        if (_isStreaming.value) stopStreaming()
         val previousId = _selectedSessionId.value
         val previousDraft = _promptInput.value
+        if (_isStreaming.value) {
+            stopStreaming(overrideSessionId = previousId)
+        }
         _selectedSessionId.value = sessionId
         viewModelScope.launch {
             if (previousId != null && previousId != sessionId) {
                 repository.updateSessionDraft(previousId, previousDraft)
             }
             val loadedSession = repository.getSessionById(sessionId)
-            _promptInput.value = loadedSession?.draftPrompt.orEmpty()
+            if (_selectedSessionId.value == sessionId) {
+                _promptInput.value = loadedSession?.draftPrompt.orEmpty()
+            }
         }
     }
 
     fun startNewChat() {
         viewModelScope.launch {
-            if (_isStreaming.value) stopStreaming()
             val prevId = _selectedSessionId.value
+            if (_isStreaming.value) {
+                stopStreaming(overrideSessionId = prevId)
+            }
             if (prevId != null) {
                 repository.updateSessionDraft(prevId, _promptInput.value)
             }
-            val providerId = activeProvider.value?.id
+            val isWebMode = chatTargetMode.value == AppPreferencesRepository.MODE_WEB_HEADLESS
+            if (isWebMode) {
+                headlessCoordinator.resetConversation()
+            }
             val newId = repository.createSession(
                 title = "Neuer Chat",
-                providerId = providerId,
-                sourceType = ChatSessionEntity.SOURCE_API
+                providerId = if (isWebMode) activeWebProfile.value?.id else activeProvider.value?.id,
+                sourceType = if (isWebMode) ChatSessionEntity.SOURCE_WEB else ChatSessionEntity.SOURCE_API
             )
             _promptInput.value = ""
             _selectedSessionId.value = newId
@@ -154,7 +292,7 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
     fun deleteSession(sessionId: Long) {
         viewModelScope.launch {
             if (_selectedSessionId.value == sessionId && _isStreaming.value) {
-                stopStreaming()
+                stopStreaming(overrideSessionId = sessionId)
             }
             repository.deleteSession(sessionId)
             if (_selectedSessionId.value == sessionId) {
@@ -165,22 +303,71 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
     }
 
     fun selectProvider(providerId: Long) {
+        if (_isStreaming.value) {
+            stopStreaming(overrideSessionId = _selectedSessionId.value)
+        }
         viewModelScope.launch {
             repository.setActiveProvider(providerId)
+            repository.setChatTargetMode(AppPreferencesRepository.MODE_API)
         }
+    }
+
+    fun selectHeadlessWebProfile(profileId: Long) {
+        if (_isStreaming.value) {
+            stopStreaming(overrideSessionId = _selectedSessionId.value)
+        }
+        viewModelScope.launch {
+            repository.setActiveWebProfile(profileId)
+            repository.setChatTargetMode(AppPreferencesRepository.MODE_WEB_HEADLESS)
+            val profile = webProfiles.value.firstOrNull { it.id == profileId }
+            if (profile != null) {
+                headlessCoordinator.ensureProfileLoaded(profile)
+                _statusFeedback.value = "${profile.name} läuft unsichtbar im Hintergrund – Fragen direkt hier stellen."
+            }
+        }
+    }
+
+    fun reloadHeadlessWebProfile() {
+        val profile = activeWebProfile.value ?: return
+        headlessCoordinator.ensureProfileLoaded(profile, forceReload = true)
+        _statusFeedback.value = "${profile.name} im Hintergrund neu geladen."
     }
 
     fun sendMessage() {
         val text = _promptInput.value.trim()
         if (text.isEmpty() || _isStreaming.value) return
 
+        if (chatTargetMode.value == AppPreferencesRepository.MODE_WEB_HEADLESS) {
+            val webProfile = activeWebProfile.value
+            if (webProfile == null) {
+                _statusFeedback.value = "Kein Web-KI-Profil verfügbar."
+                return
+            }
+            _promptInput.value = ""
+            draftSaveJob?.cancel()
+            viewModelScope.launch {
+                val sessionId = _selectedSessionId.value ?: repository.createSession(
+                    title = text.take(36),
+                    providerId = webProfile.id,
+                    sourceType = ChatSessionEntity.SOURCE_WEB
+                ).also { _selectedSessionId.value = it }
+
+                repository.addUserMessage(sessionId, text, "Nutzer")
+                startHeadlessTurn(sessionId = sessionId, profile = webProfile, prompt = text)
+            }
+            return
+        }
+
         val provider = activeProvider.value
         if (provider == null) {
-            _statusFeedback.value = "Bitte zuerst im Tresor einen KI-Anbieter anlegen."
+            _statusFeedback.value = "Bitte zuerst im Tresor einen KI-Anbieter anlegen oder eine unsichtbare Web-KI wählen."
             return
         }
 
         when (val keyStatus = repository.getDecryptStatus(provider)) {
+            is DecryptStatus.KeyInvalidated -> {
+                _statusFeedback.value = "Keystore-Schlüssel für ${provider.name} ungültig (${keyStatus.reason}). Bitte Key im Tresor neu speichern."
+            }
             is DecryptStatus.Corrupted -> {
                 _statusFeedback.value = "Keystore-Warnung für ${provider.name}: ${keyStatus.reason} Bitte Key im Tresor neu speichern."
             }
@@ -211,29 +398,46 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
     fun retryLastError(errorMessageId: Long) {
         if (_isStreaming.value) return
         val sessionId = _selectedSessionId.value ?: return
-        val provider = activeProvider.value ?: return
 
         viewModelScope.launch {
             val snapshot = repository.getMessagesSnapshot(sessionId)
             val filtered = snapshot.filter { it.id != errorMessageId }
-            if (filtered.none { it.role == ChatMessageEntity.ROLE_USER }) return@launch
-            runCompletionStream(sessionId, provider, overrideHistory = filtered, replaceMessageId = errorMessageId)
+            val lastUserMsg = filtered.lastOrNull { it.role == ChatMessageEntity.ROLE_USER } ?: return@launch
+
+            if (chatTargetMode.value == AppPreferencesRepository.MODE_WEB_HEADLESS) {
+                val webProfile = activeWebProfile.value ?: return@launch
+                startHeadlessTurn(
+                    sessionId = sessionId,
+                    profile = webProfile,
+                    prompt = lastUserMsg.content,
+                    replaceMessageId = errorMessageId
+                )
+            } else {
+                val provider = activeProvider.value ?: return@launch
+                runCompletionStream(sessionId, provider, overrideHistory = filtered, replaceMessageId = errorMessageId)
+            }
         }
     }
 
     fun regenerateAssistantMessage(assistantMessageId: Long) {
         if (_isStreaming.value) return
         val sessionId = _selectedSessionId.value ?: return
-        val provider = activeProvider.value ?: return
 
         viewModelScope.launch {
             val snapshot = repository.getMessagesSnapshot(sessionId)
             val targetIdx = snapshot.indexOfFirst { it.id == assistantMessageId }
             if (targetIdx <= 0) return@launch
             val historyBefore = snapshot.subList(0, targetIdx)
-            if (historyBefore.none { it.role == ChatMessageEntity.ROLE_USER }) return@launch
+            val lastUserMsg = historyBefore.lastOrNull { it.role == ChatMessageEntity.ROLE_USER } ?: return@launch
             repository.deleteMessagesFrom(sessionId, assistantMessageId)
-            runCompletionStream(sessionId, provider, overrideHistory = historyBefore)
+
+            if (chatTargetMode.value == AppPreferencesRepository.MODE_WEB_HEADLESS) {
+                val webProfile = activeWebProfile.value ?: return@launch
+                startHeadlessTurn(sessionId = sessionId, profile = webProfile, prompt = lastUserMsg.content)
+            } else {
+                val provider = activeProvider.value ?: return@launch
+                runCompletionStream(sessionId, provider, overrideHistory = historyBefore)
+            }
         }
     }
 
@@ -241,7 +445,6 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
         val cleaned = newContent.trim()
         if (cleaned.isEmpty() || _isStreaming.value) return
         val sessionId = _selectedSessionId.value ?: return
-        val provider = activeProvider.value ?: return
 
         viewModelScope.launch {
             val snapshot = repository.getMessagesSnapshot(sessionId)
@@ -261,9 +464,32 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
                 isError = false,
                 role = ChatMessageEntity.ROLE_USER
             )
-            val updatedHistory = repository.getMessagesSnapshot(sessionId)
-            runCompletionStream(sessionId, provider, overrideHistory = updatedHistory)
+
+            if (chatTargetMode.value == AppPreferencesRepository.MODE_WEB_HEADLESS) {
+                val webProfile = activeWebProfile.value ?: return@launch
+                startHeadlessTurn(sessionId = sessionId, profile = webProfile, prompt = cleaned)
+            } else {
+                val provider = activeProvider.value ?: return@launch
+                val updatedHistory = repository.getMessagesSnapshot(sessionId)
+                runCompletionStream(sessionId, provider, overrideHistory = updatedHistory)
+            }
         }
+    }
+
+    private fun startHeadlessTurn(
+        sessionId: Long,
+        profile: WebAiProfileEntity,
+        prompt: String,
+        replaceMessageId: Long? = null
+    ) {
+        streamJob?.cancel()
+        _isStreaming.value = true
+        _streamingContent.value = ""
+        _streamingPhaseHint.value = "Steuere ${profile.name} unsichtbar per JavaScript…"
+        activeHeadlessSessionId = sessionId
+        activeHeadlessReplaceMessageId = replaceMessageId
+        activeHeadlessProfileName = profile.name
+        activeHeadlessTurnId = headlessCoordinator.submitAutonomousTurn(profile, prompt)
     }
 
     private fun runCompletionStream(
@@ -272,20 +498,20 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
         overrideHistory: List<ChatMessageEntity>? = null,
         replaceMessageId: Long? = null
     ) {
+        clearHeadlessTracking()
         streamJob?.cancel()
         _isStreaming.value = true
         _streamingContent.value = ""
+        _streamingPhaseHint.value = "Verbinde mit ${provider.name}…"
 
         streamJob = viewModelScope.launch {
             val history = overrideHistory ?: repository.getMessagesSnapshot(sessionId)
             val buffer = StringBuilder()
-            var lastUiEmitMs = 0L
 
-            // Periodic flush coroutine guarantees latest delta renders within ~60ms without recomposing on every single byte
             val tickerJob = launch {
                 while (true) {
                     delay(65)
-                    val snapshot = buffer.toString()
+                    val snapshot = synchronized(buffer) { buffer.toString() }
                     if (snapshot != _streamingContent.value) {
                         _streamingContent.value = snapshot
                     }
@@ -296,16 +522,15 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
                 repository.streamCompletion(provider, history).collect { event ->
                     when (event) {
                         is ApiStreamEvent.Chunk -> {
-                            buffer.append(event.delta)
-                            val now = System.currentTimeMillis()
-                            if (now - lastUiEmitMs >= 60L) {
-                                lastUiEmitMs = now
-                                _streamingContent.value = buffer.toString()
+                            _streamingPhaseHint.value = null
+                            synchronized(buffer) {
+                                buffer.append(event.delta)
                             }
                         }
                         is ApiStreamEvent.Completed -> {
                             tickerJob.cancel()
-                            val finalText = event.fullText.ifBlank { buffer.toString() }
+                            val buffered = synchronized(buffer) { buffer.toString() }
+                            val finalText = event.fullText.ifBlank { buffered }
                             if (replaceMessageId != null) {
                                 repository.updateMessageContent(
                                     messageId = replaceMessageId,
@@ -323,6 +548,7 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
                                 )
                             }
                             _streamingContent.value = ""
+                            _streamingPhaseHint.value = null
                             _isStreaming.value = false
                         }
                         is ApiStreamEvent.Failed -> {
@@ -344,6 +570,7 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
                                 )
                             }
                             _streamingContent.value = ""
+                            _streamingPhaseHint.value = null
                             _isStreaming.value = false
                         }
                     }
@@ -354,19 +581,30 @@ class ChatViewModel(private val repository: NexusRepository) : ViewModel() {
         }
     }
 
-    fun stopStreaming() {
+    fun stopStreaming(overrideSessionId: Long? = null) {
         val partial = _streamingContent.value.trim()
-        val sessionId = _selectedSessionId.value
-        val label = activeProvider.value?.modelId ?: "KI"
+        val sessionId = overrideSessionId ?: _selectedSessionId.value
+        val isWeb = chatTargetMode.value == AppPreferencesRepository.MODE_WEB_HEADLESS
+        val label = if (isWeb) {
+            "${activeWebProfile.value?.name ?: "Web-KI"} (Web-JS)"
+        } else {
+            activeProvider.value?.modelId ?: "KI"
+        }
+
+        if (activeHeadlessTurnId != null) {
+            headlessCoordinator.cancelActiveTurn()
+            clearHeadlessTracking()
+        }
         streamJob?.cancel()
         streamJob = null
         _isStreaming.value = false
         _streamingContent.value = ""
+        _streamingPhaseHint.value = null
         if (partial.isNotEmpty() && sessionId != null) {
             viewModelScope.launch {
                 repository.addAssistantMessage(
                     sessionId = sessionId,
-                    content = "$partial\n\n[Stream gestoppt]",
+                    content = "$partial\n\n[Antwort gestoppt]",
                     sourceLabel = label,
                     isError = false
                 )

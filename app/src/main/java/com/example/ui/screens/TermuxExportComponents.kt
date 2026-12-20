@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderZip
+import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Visibility
@@ -44,13 +45,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.example.export.TermuxExportInfo
 import com.example.export.TermuxScriptExporter
+import com.example.security.ClipboardHelper
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.Dispatchers
@@ -63,7 +63,6 @@ fun TermuxExportCard(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
     var exportInfo by remember { mutableStateOf(TermuxExportInfo(0, emptyList())) }
@@ -123,6 +122,30 @@ fun TermuxExportCard(
         }
     }
 
+    val saveAllInOneLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/x-shellscript")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                isExporting = true
+                val result = runCatching {
+                    val allInOneScript = TermuxScriptExporter.buildAllInOneScript(context)
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { stream ->
+                            stream.write(allInOneScript.toByteArray(StandardCharsets.UTF_8))
+                        } ?: error("Ziel-Datei konnte nicht geöffnet werden.")
+                    }
+                }
+                isExporting = false
+                result.onSuccess {
+                    snackbarHostState.showSnackbar("All-in-One-Skript gespeichert: nexusrelay_all_in_one.sh")
+                }.onFailure { err ->
+                    snackbarHostState.showSnackbar("Fehler beim Speichern: ${err.localizedMessage ?: "Unbekannt"}")
+                }
+            }
+        }
+    }
+
     Card(
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(
@@ -165,7 +188,7 @@ fun TermuxExportCard(
                 color = MaterialTheme.colorScheme.surfaceContainerLowest
             ) {
                 Text(
-                    text = "cat > setup.sh && chmod +x setup.sh && ./setup.sh\nbash compile_android_termux.sh",
+                    text = "bash nexusrelay_all_in_one.sh",
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -173,18 +196,38 @@ fun TermuxExportCard(
                 )
             }
 
+            Button(
+                onClick = { saveAllInOneLauncher.launch(TermuxScriptExporter.FILE_ALL_IN_ONE_SCRIPT) },
+                enabled = !isExporting && exportInfo.files.isNotEmpty(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("download_all_in_one_termux_button")
+            ) {
+                if (isExporting) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Default.RocketLaunch, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
+                Spacer(Modifier.width(8.dp))
+                Text("All-in-One Termux Skript (.sh)")
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Button(
+                FilledTonalButton(
                     onClick = {
                         scope.launch {
                             isExporting = true
                             val result = runCatching {
                                 val script = TermuxScriptExporter.buildClipboardScript(context)
-                                clipboardManager.setText(AnnotatedString(script))
-                                script
+                                ClipboardHelper.copyText(
+                                    context = context,
+                                    label = "NexusRelay Termux Setup",
+                                    text = script,
+                                    isSensitive = false
+                                ).getOrThrow()
                             }
                             isExporting = false
                             result.onSuccess {
@@ -192,9 +235,14 @@ fun TermuxExportCard(
                                     "Termux-Skript kopiert (${exportInfo.fileCount} Projektdateien). In Termux einfügen & starten."
                                 )
                             }.onFailure { err ->
-                                snackbarHostState.showSnackbar(
-                                    "Kopieren fehlgeschlagen: ${err.localizedMessage ?: "Unbekannt"}"
-                                )
+                                if (err is IllegalArgumentException) {
+                                    snackbarHostState.showSnackbar("Zu groß für Zwischenablage – wird als .sh gespeichert")
+                                    saveFileLauncher.launch("setup_nexusrelay.sh")
+                                } else {
+                                    snackbarHostState.showSnackbar(
+                                        "Kopieren fehlgeschlagen: ${err.localizedMessage ?: "Unbekannt"}"
+                                    )
+                                }
                             }
                         }
                     },
@@ -235,13 +283,23 @@ fun TermuxExportCard(
                             isExporting = true
                             val result = runCatching {
                                 val script = TermuxScriptExporter.buildCompileAndroidScript(context)
-                                clipboardManager.setText(AnnotatedString(script))
+                                ClipboardHelper.copyText(
+                                    context = context,
+                                    label = "NexusRelay Build-Skript",
+                                    text = script,
+                                    isSensitive = false
+                                ).getOrThrow()
                             }
                             isExporting = false
                             result.onSuccess {
                                 snackbarHostState.showSnackbar("compile_android_termux.sh in Zwischenablage kopiert.")
                             }.onFailure { err ->
-                                snackbarHostState.showSnackbar("Fehler: ${err.localizedMessage ?: "Unbekannt"}")
+                                if (err is IllegalArgumentException) {
+                                    snackbarHostState.showSnackbar("Zu groß für Zwischenablage – wird als .sh gespeichert")
+                                    saveCompileScriptLauncher.launch(TermuxScriptExporter.FILE_COMPILE_SCRIPT)
+                                } else {
+                                    snackbarHostState.showSnackbar("Fehler: ${err.localizedMessage ?: "Unbekannt"}")
+                                }
                             }
                         }
                     },
@@ -366,10 +424,24 @@ fun TermuxExportCard(
             confirmButton = {
                 Button(
                     onClick = {
-                        clipboardManager.setText(AnnotatedString(scriptText))
+                        val copyResult = ClipboardHelper.copyText(
+                            context = context,
+                            label = "NexusRelay Termux Setup",
+                            text = scriptText,
+                            isSensitive = false
+                        )
                         previewScript = null
                         scope.launch {
-                            snackbarHostState.showSnackbar("Termux-Skript in Zwischenablage kopiert.")
+                            copyResult.onSuccess {
+                                snackbarHostState.showSnackbar("Termux-Skript in Zwischenablage kopiert.")
+                            }.onFailure { err ->
+                                if (err is IllegalArgumentException) {
+                                    snackbarHostState.showSnackbar("Zu groß für Zwischenablage – wird als .sh gespeichert")
+                                    saveFileLauncher.launch("setup_nexusrelay.sh")
+                                } else {
+                                    snackbarHostState.showSnackbar("Kopieren fehlgeschlagen: ${err.localizedMessage ?: "Unbekannt"}")
+                                }
+                            }
                         }
                     }
                 ) {

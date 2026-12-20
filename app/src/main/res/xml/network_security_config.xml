@@ -1,12 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false">
+    <!-- Cleartext HTTP for arbitrary LAN IPs (192.168.x.x / 10.x.x.x / 172.16-31.x.x) cannot be
+         expressed via domain-config wildcards; public cleartext HTTP is blocked at runtime by
+         UrlValidator, OkHttp network interceptors, and WebView shouldInterceptRequest. -->
+    <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="true">local</domain>
+        <domain includeSubdomains="true">lan</domain>
+        <domain includeSubdomains="true">home</domain>
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">10.0.2.2</domain>
         <domain includeSubdomains="false">0.0.0.0</domain>

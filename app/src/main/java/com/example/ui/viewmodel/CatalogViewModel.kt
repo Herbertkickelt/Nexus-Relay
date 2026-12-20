@@ -9,6 +9,7 @@ import com.example.data.catalog.EndpointProbeState
 import com.example.data.catalog.LiveCatalogFetchResult
 import com.example.data.catalog.ModelCatalogService
 import com.example.data.local.AiProviderEntity
+import com.example.data.local.ProbeLogEntity
 import com.example.data.repository.NexusRepository
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -28,8 +29,7 @@ class CatalogViewModel(
     private val catalogService: ModelCatalogService = ModelCatalogService()
 ) : ViewModel() {
 
-    private val _curatedEntries = MutableStateFlow(catalogService.getCuratedEntries())
-    private val _liveEntries = MutableStateFlow<List<CatalogModelEntry>>(emptyList())
+    private val fallbackCurated = catalogService.getCuratedEntries()
 
     private val _selectedCategory = MutableStateFlow(CatalogCategory.ALL)
     val selectedCategory: StateFlow<CatalogCategory> = _selectedCategory.asStateFlow()
@@ -43,8 +43,7 @@ class CatalogViewModel(
     private val _isProbingAll = MutableStateFlow(false)
     val isProbingAll: StateFlow<Boolean> = _isProbingAll.asStateFlow()
 
-    private val _probeStates = MutableStateFlow<Map<String, EndpointProbeState>>(emptyMap())
-    val probeStates: StateFlow<Map<String, EndpointProbeState>> = _probeStates.asStateFlow()
+    private val _activeProbeStates = MutableStateFlow<Map<String, EndpointProbeState>>(emptyMap())
 
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
@@ -52,25 +51,16 @@ class CatalogViewModel(
     private val _pendingKeyEntry = MutableStateFlow<Pair<CatalogModelEntry, AiProviderEntity>?>(null)
     val pendingKeyEntry: StateFlow<Pair<CatalogModelEntry, AiProviderEntity>?> = _pendingKeyEntry.asStateFlow()
 
-    init {
-        viewModelScope.launch {
-            val cachedJson = repository.cachedLiveCatalogJson.first()
-            if (cachedJson.isNotBlank()) {
-                val restored = ModelCatalogService.deserializeEntries(cachedJson)
-                if (restored.isNotEmpty()) {
-                    _liveEntries.value = restored
-                }
-            }
-        }
-    }
+    val recentProbeLogs: StateFlow<List<ProbeLogEntity>> = repository.recentProbeLogs
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val filteredEntries: StateFlow<List<CatalogModelEntry>> = combine(
-        _curatedEntries,
-        _liveEntries,
+        repository.catalogEntries,
         _selectedCategory,
         _searchQuery
-    ) { curated, live, category, query ->
-        val all = curated + live
+    ) { dbEntries, category, query ->
+        val source = if (dbEntries.isNotEmpty()) dbEntries else fallbackCurated
+        val all = source.distinctBy { it.id }
         val q = query.trim().lowercase()
 
         all.filter { entry ->
@@ -78,6 +68,11 @@ class CatalogViewModel(
                 CatalogCategory.ALL -> true
                 CatalogCategory.UNCENSORED -> entry.isUncensored
                 CatalogCategory.KEYLESS -> !entry.requiresApiKey || entry.isFreeTier
+                CatalogCategory.PRIVACY_TEE -> entry.privacyTier in setOf(
+                    ModelCatalogService.PRIVACY_TEE,
+                    ModelCatalogService.PRIVACY_E2EE,
+                    ModelCatalogService.PRIVACY_ZERO_LOG
+                )
                 CatalogCategory.WEB_PORTALS -> entry.webUrl.isNotBlank()
                 CatalogCategory.LIVE -> entry.isLiveDiscovered
             }
@@ -86,11 +81,22 @@ class CatalogViewModel(
                     entry.providerName.lowercase().contains(q) ||
                     entry.modelId.lowercase().contains(q) ||
                     entry.description.lowercase().contains(q) ||
+                    entry.privacyTier.lowercase().contains(q) ||
                     entry.tags.any { it.lowercase().contains(q) }
             }
             matchesCat && matchesQuery
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), catalogService.getCuratedEntries())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), fallbackCurated)
+
+    val probeStates: StateFlow<Map<String, EndpointProbeState>> = combine(
+        repository.catalogEntries,
+        _activeProbeStates
+    ) { dbEntries, active ->
+        val persisted = dbEntries.mapNotNull { entry ->
+            entry.lastProbe?.let { entry.id to it }
+        }.toMap()
+        persisted + active
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     fun selectCategory(category: CatalogCategory) {
         _selectedCategory.value = category
@@ -112,7 +118,7 @@ class CatalogViewModel(
 
     fun probeVisibleEndpoints() {
         if (_isProbingAll.value) return
-        val targets = filteredEntries.value.take(15)
+        val targets = filteredEntries.value.take(20)
         if (targets.isEmpty()) return
 
         viewModelScope.launch {
@@ -126,16 +132,17 @@ class CatalogViewModel(
                 }
             }.awaitAll()
             val onlineCount = results.count { it.second.isReachable }
-            _statusMessage.value = "Live-Check abgeschlossen: $onlineCount von ${results.size} Endpunkten erreichbar."
+            _statusMessage.value = "Live-Check gespeichert: $onlineCount von ${results.size} Endpunkten erreichbar."
             _isProbingAll.value = false
         }
     }
 
     private suspend fun probeEntrySuspend(entry: CatalogModelEntry): EndpointProbeState.Checked {
-        _probeStates.value = _probeStates.value + (entry.id to EndpointProbeState.Checking)
+        _activeProbeStates.value = _activeProbeStates.value + (entry.id to EndpointProbeState.Checking)
         val storedKey = findStoredKeyForEntry(entry)
         val result = catalogService.probeCatalogEntry(entry, storedKey)
-        _probeStates.value = _probeStates.value + (entry.id to result)
+        repository.recordCatalogProbeResult(entry, result)
+        _activeProbeStates.value = _activeProbeStates.value + (entry.id to result)
         return result
     }
 
@@ -155,10 +162,16 @@ class CatalogViewModel(
             _isRefreshingLive.value = true
             when (val res = catalogService.fetchLiveUncensoredModels()) {
                 is LiveCatalogFetchResult.Success -> {
-                    _liveEntries.value = res.entries
-                    repository.saveCachedLiveCatalogJson(ModelCatalogService.serializeEntries(res.entries))
-                    _statusMessage.value =
-                        "${res.entries.size} Live-Modelle geladen (${res.pollinationsCount} ohne Key, ${res.openRouterCount} OpenRouter)."
+                    repository.saveLiveCatalogEntries(res.entries)
+                    val topSources = res.sourceCounts.entries
+                        .filter { it.value > 0 }
+                        .take(4)
+                        .joinToString(" · ") { "${it.key}: ${it.value}" }
+                    _statusMessage.value = if (topSources.isNotBlank()) {
+                        "${res.entries.size} Live-Modelle gespeichert ($topSources)."
+                    } else {
+                        "${res.entries.size} Live-Modelle in Room gespeichert."
+                    }
                     if (_selectedCategory.value == CatalogCategory.ALL && res.entries.isNotEmpty()) {
                         _selectedCategory.value = CatalogCategory.LIVE
                     }
@@ -226,6 +239,18 @@ class CatalogViewModel(
             if (web != null) {
                 _statusMessage.value = "Öffne ${web.name} in der Web-Steuerung."
                 onOpened()
+            } else {
+                _statusMessage.value = "Für dieses Modell ist keine Web-URL hinterlegt."
+            }
+        }
+    }
+
+    fun useWebInHeadlessChat(entry: CatalogModelEntry, onActivated: () -> Unit) {
+        viewModelScope.launch {
+            val web = repository.activateCatalogWebHeadlessEntry(entry)
+            if (web != null) {
+                _statusMessage.value = "${web.name} läuft unsichtbar im Chat."
+                onActivated()
             } else {
                 _statusMessage.value = "Für dieses Modell ist keine Web-URL hinterlegt."
             }

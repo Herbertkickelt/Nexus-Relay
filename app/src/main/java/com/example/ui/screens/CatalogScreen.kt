@@ -19,12 +19,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -33,6 +36,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,6 +65,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.catalog.CatalogCategory
 import com.example.data.catalog.CatalogModelEntry
 import com.example.data.catalog.EndpointProbeState
+import com.example.data.catalog.ModelCatalogService
+import com.example.data.local.ProbeLogEntity
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.CatalogViewModel
 
@@ -79,8 +85,10 @@ fun CatalogScreen(
     val isRefreshingLive by viewModel.isRefreshingLive.collectAsStateWithLifecycle()
     val isProbingAll by viewModel.isProbingAll.collectAsStateWithLifecycle()
     val probeStates by viewModel.probeStates.collectAsStateWithLifecycle()
+    val recentProbeLogs by viewModel.recentProbeLogs.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val pendingKeyEntry by viewModel.pendingKeyEntry.collectAsStateWithLifecycle()
+    var showProbeHistory by remember { mutableStateOf(false) }
 
     LaunchedEffect(statusMessage) {
         statusMessage?.let {
@@ -107,15 +115,37 @@ fun CatalogScreen(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = "Filterlose Modelle & Portale",
-                        style = MaterialTheme.typography.headlineSmall
-                    )
-                    Text(
-                        text = "uncensored.ai, nofilter.ai, Open-Weights & Live-Discovery.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Filterlose Modelle & Portale",
+                                style = MaterialTheme.typography.headlineSmall
+                            )
+                            Text(
+                                text = "Real geprüfte APIs (Dec 2026), TEE/E2EE, Web-Portale & Live-Discovery.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (recentProbeLogs.isNotEmpty()) {
+                            IconButton(
+                                onClick = { showProbeHistory = true },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("catalog_probe_history_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.History,
+                                    contentDescription = "Prüfprotokoll anzeigen",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -177,6 +207,16 @@ fun CatalogScreen(
                     leadingIcon = {
                         Icon(Icons.Default.Search, contentDescription = "Modelle suchen")
                     },
+                    trailingIcon = if (searchQuery.isNotEmpty()) {
+                        {
+                            IconButton(
+                                onClick = { viewModel.updateSearchQuery("") },
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Icon(Icons.Default.Clear, contentDescription = "Suche leeren")
+                            }
+                        }
+                    } else null,
                     placeholder = {
                         Text("Suche nach uncensored.ai, nofilter, Dolphin, Venice…")
                     },
@@ -235,6 +275,7 @@ fun CatalogScreen(
                     onProbe = { viewModel.probeEndpoint(entry) },
                     onTagClick = { tag -> viewModel.updateSearchQuery(tag) },
                     onUseInChat = { viewModel.activateInChat(entry, onNavigateToChat) },
+                    onUseWebHeadless = { viewModel.useWebInHeadlessChat(entry, onNavigateToChat) },
                     onOpenInWeb = { viewModel.openInWebControl(entry, onNavigateToWeb) },
                     modifier = Modifier.widthIn(max = 760.dp)
                 )
@@ -302,6 +343,13 @@ fun CatalogScreen(
             }
         )
     }
+
+    if (showProbeHistory) {
+        ProbeHistoryDialog(
+            logs = recentProbeLogs,
+            onDismiss = { showProbeHistory = false }
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -312,6 +360,7 @@ private fun CatalogEntryCard(
     onProbe: () -> Unit,
     onTagClick: (String) -> Unit,
     onUseInChat: () -> Unit,
+    onUseWebHeadless: () -> Unit,
     onOpenInWeb: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -347,29 +396,47 @@ private fun CatalogEntryCard(
                     )
                 }
 
-                if (!entry.requiresApiKey) {
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.tertiaryContainer
-                    ) {
-                        Text(
-                            text = "Ohne Key",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (entry.privacyTier == ModelCatalogService.PRIVACY_TEE || entry.privacyTier == ModelCatalogService.PRIVACY_E2EE) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = entry.privacyTier,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                     }
-                } else if (entry.isFreeTier) {
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = MaterialTheme.colorScheme.secondaryContainer
-                    ) {
-                        Text(
-                            text = "Free-Tier",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
+                    if (!entry.requiresApiKey) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.tertiaryContainer
+                        ) {
+                            Text(
+                                text = "Ohne Key",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    } else if (entry.isFreeTier) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Text(
+                                text = "Free-Tier",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -412,6 +479,40 @@ private fun CatalogEntryCard(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        if (entry.contextLength != null || entry.verifiedDate.isNotBlank()) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (entry.verifiedDate.isNotBlank()) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.VerifiedUser,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.tertiary,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                        Text(
+                                            text = "Geprüft ${entry.verifiedDate}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.tertiary
+                                        )
+                                    }
+                                }
+                                entry.contextLength?.let { ctx ->
+                                    Text(
+                                        text = ModelCatalogService.formatContextTag(ctx),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFontFamily
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -439,7 +540,8 @@ private fun CatalogEntryCard(
                     } else {
                         MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
                     }
-                    else -> MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurface
+                    EndpointProbeState.Idle ->
+                        MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurface
                 }
                 Surface(
                     shape = MaterialTheme.shapes.small,
@@ -475,7 +577,7 @@ private fun CatalogEntryCard(
                                     color = contentColor
                                 )
                             }
-                            else -> Unit
+                            EndpointProbeState.Idle -> Unit
                         }
                     }
                 }
@@ -504,6 +606,21 @@ private fun CatalogEntryCard(
                 }
 
                 if (entry.webUrl.isNotBlank()) {
+                    FilledTonalButton(
+                        onClick = onUseWebHeadless,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("catalog_use_web_headless_${entry.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Chat,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Web-Auto im Chat")
+                    }
+
                     OutlinedButton(
                         onClick = onOpenInWeb,
                         modifier = Modifier
@@ -516,7 +633,7 @@ private fun CatalogEntryCard(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text("Web-KI öffnen")
+                        Text("Web-Tab")
                     }
                 }
 
@@ -538,4 +655,66 @@ private fun CatalogEntryCard(
             }
         }
     }
+}
+
+@Composable
+private fun ProbeHistoryDialog(
+    logs: List<ProbeLogEntity>,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Default.History, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text("Live-Prüfprotokoll (${logs.size})")
+            }
+        },
+        text = {
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                items(logs.take(40), key = { it.id }) { log ->
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = if (log.isReachable) {
+                            MaterialTheme.colorScheme.tertiaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.errorContainer
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = log.targetLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = if (log.isReachable) {
+                                    MaterialTheme.colorScheme.onTertiaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onErrorContainer
+                                }
+                            )
+                            Text(
+                                text = log.summary,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                color = if (log.isReachable) {
+                                    MaterialTheme.colorScheme.onTertiaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onErrorContainer
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Schließen")
+            }
+        }
+    )
 }

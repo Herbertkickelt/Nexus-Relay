@@ -1,6 +1,7 @@
 package com.example.security
 
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.nio.ByteBuffer
@@ -14,6 +15,7 @@ import javax.crypto.spec.GCMParameterSpec
 sealed interface DecryptStatus {
     data object Empty : DecryptStatus
     data class Success(val value: String) : DecryptStatus
+    data class KeyInvalidated(val reason: String) : DecryptStatus
     data class Corrupted(val reason: String) : DecryptStatus
 }
 
@@ -55,7 +57,7 @@ class AndroidKeystoreCipher(
 
     override fun decryptDetailed(encodedPayload: String): DecryptStatus {
         if (encodedPayload.isEmpty()) return DecryptStatus.Empty
-        return runCatching {
+        return try {
             val raw = Base64.decode(encodedPayload, Base64.NO_WRAP)
             val buffer = ByteBuffer.wrap(raw)
             if (raw.size < 8) return DecryptStatus.Corrupted("Ungültige Keystore-Nutzlast.")
@@ -74,7 +76,11 @@ class AndroidKeystoreCipher(
             cipher.init(Cipher.DECRYPT_MODE, secretKey, spec)
             val plainBytes = cipher.doFinal(ciphertext)
             DecryptStatus.Success(String(plainBytes, StandardCharsets.UTF_8))
-        }.getOrElse { err ->
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            DecryptStatus.KeyInvalidated(
+                "Android-Keystore-Schlüssel wurde invalidiert (z. B. nach Änderung der Gerätesperre). Bitte API-Schlüssel neu speichern."
+            )
+        } catch (err: Exception) {
             DecryptStatus.Corrupted(err.localizedMessage ?: "Keystore-Entschlüsselung fehlgeschlagen.")
         }
     }

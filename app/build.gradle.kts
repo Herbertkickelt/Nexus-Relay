@@ -114,8 +114,24 @@ abstract class GenerateTermuxBundlesTask : DefaultTask() {
     GZIPOutputStream(BufferedOutputStream(FileOutputStream(destFile))).use { gzip ->
       for (file in files) {
         val relPath = file.relativeTo(root).invariantSeparatorsPath
+        val relPathBytes = relPath.toByteArray(StandardCharsets.UTF_8)
+        if (relPathBytes.size > 100) {
+          val paxPayload = buildPaxPathRecord(relPath)
+          val paxName = "PaxHeaders.0/" + file.name.take(64)
+          val paxHeader = buildTarHeader(
+            path = paxName,
+            size = paxPayload.size.toLong(),
+            typeFlag = 'x'.code.toByte()
+          )
+          gzip.write(paxHeader)
+          gzip.write(paxPayload)
+          val paxRem = paxPayload.size % 512
+          if (paxRem != 0) {
+            gzip.write(ByteArray(512 - paxRem))
+          }
+        }
         val bytes = file.readBytes()
-        val header = buildTarHeader(relPath, bytes.size.toLong())
+        val header = buildTarHeader(relPath, bytes.size.toLong(), typeFlag = '0'.code.toByte())
         gzip.write(header)
         gzip.write(bytes)
         val remainder = bytes.size % 512
@@ -128,7 +144,20 @@ abstract class GenerateTermuxBundlesTask : DefaultTask() {
     }
   }
 
-  private fun buildTarHeader(path: String, size: Long): ByteArray {
+  private fun buildPaxPathRecord(path: String): ByteArray {
+    val body = " path=$path\n"
+    var totalLen = body.toByteArray(StandardCharsets.UTF_8).size + 2
+    while (true) {
+      val candidate = "$totalLen$body"
+      val actualLen = candidate.toByteArray(StandardCharsets.UTF_8).size
+      if (actualLen == totalLen) {
+        return candidate.toByteArray(StandardCharsets.UTF_8)
+      }
+      totalLen = actualLen
+    }
+  }
+
+  private fun buildTarHeader(path: String, size: Long, typeFlag: Byte): ByteArray {
     val header = ByteArray(512)
     val pathBytes = path.toByteArray(StandardCharsets.UTF_8)
     if (pathBytes.size <= 100) {
@@ -148,7 +177,7 @@ abstract class GenerateTermuxBundlesTask : DefaultTask() {
     writeAsciiField(header, 124, 12, size.toString(8).padStart(11, '0') + "\u0000")
     writeAsciiField(header, 136, 12, "00000000000\u0000")
     for (i in 148 until 156) header[i] = ' '.code.toByte()
-    header[156] = '0'.code.toByte()
+    header[156] = typeFlag
     writeAsciiField(header, 257, 6, "ustar\u0000")
     writeAsciiField(header, 263, 2, "00")
 
@@ -235,6 +264,7 @@ dependencies {
   implementation(libs.androidx.navigation.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
+  implementation(libs.androidx.webkit)
   // implementation(libs.coil.compose)
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)

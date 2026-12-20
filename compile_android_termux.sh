@@ -200,13 +200,29 @@ export ANDROID_HOME="${ANDROID_HOME:-$HOME/android-sdk}"
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools"
 
+download_file() {
+  local url="$1"
+  local dest="$2"
+  if command -v wget >/dev/null 2>&1; then
+    if wget -q --tries=3 --timeout=30 -O "$dest" "$url"; then
+      return 0
+    fi
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 3 --connect-timeout 20 -o "$dest" "$url"
+    return $?
+  fi
+  echo "[FEHLER] Download fehlgeschlagen (weder wget noch curl erfolgreich): $url" >&2
+  return 1
+}
+
 SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 if [ ! -x "$SDKMANAGER" ]; then
   echo "Lade Android Command-Line Tools nach $ANDROID_HOME ..."
   mkdir -p "$ANDROID_HOME/cmdline-tools"
   TMP_ZIP="$(mktemp -t cmdlinetools_XXXXXX.zip)"
   CMDLINE_URL="https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
-  wget -q -O "$TMP_ZIP" "$CMDLINE_URL"
+  download_file "$CMDLINE_URL" "$TMP_ZIP"
   TMP_EXTRACT="$(mktemp -d)"
   unzip -q "$TMP_ZIP" -d "$TMP_EXTRACT"
   rm -rf "$ANDROID_HOME/cmdline-tools/latest"
@@ -247,7 +263,7 @@ if [ -z "$GRADLE_CMD" ]; then
     echo "Lade Gradle $GRADLE_VERSION_REQ nach $GRADLE_DIR ..."
     mkdir -p "$HOME/.nexusrelay_tools"
     TMP_GZIP="$(mktemp -t gradle_XXXXXX.zip)"
-    wget -q -O "$TMP_GZIP" "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION_REQ}-bin.zip"
+    download_file "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION_REQ}-bin.zip" "$TMP_GZIP"
     unzip -q "$TMP_GZIP" -d "$HOME/.nexusrelay_tools"
     rm -f "$TMP_GZIP"
     chmod +x "$GRADLE_DIR/bin/gradle"
@@ -290,6 +306,29 @@ if [ -n "$AAPT2_BIN" ]; then
   GRADLE_FLAGS+=("-Pandroid.aapt2FromMavenOverride=$AAPT2_BIN")
 fi
 
+# Speicher-Schutz: -Xmx dynamisch an Geräte-RAM anpassen (verhindert OOM / Exit 137 in Termux)
+SAFE_XMX_MB=2048
+if [ -r /proc/meminfo ]; then
+  MEM_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo || true)"
+  if [ -n "$MEM_KB" ] && [ "$MEM_KB" -gt 0 ] 2>/dev/null; then
+    MEM_MB=$((MEM_KB / 1024))
+    if [ "$MEM_MB" -le 4500 ]; then
+      SAFE_XMX_MB=1536
+    elif [ "$MEM_MB" -le 6500 ]; then
+      SAFE_XMX_MB=2048
+    elif [ "$MEM_MB" -le 9000 ]; then
+      SAFE_XMX_MB=2560
+    else
+      SAFE_XMX_MB=3072
+    fi
+    echo "Erkannter RAM: ${MEM_MB} MB -> Gradle Heap-Limit: -Xmx${SAFE_XMX_MB}m"
+  fi
+fi
+GRADLE_FLAGS+=(
+  "-Dorg.gradle.jvmargs=-Xmx${SAFE_XMX_MB}m -Dfile.encoding=UTF-8"
+  "-Dkotlin.compiler.execution.strategy=in-process"
+)
+
 # 8. Kompilierung starten
 echo "Starte Gradle-Build ($GRADLE_CMD ${GRADLE_FLAGS[*]})..."
 "$GRADLE_CMD" "${GRADLE_FLAGS[@]}"
@@ -310,13 +349,17 @@ if command -v sha256sum >/dev/null 2>&1; then
 fi
 
 if [ "$USE_NATIVE_MIRROR" -eq 1 ]; then
-  cp "$APK_PATH" "$ORIG_DIR/NexusRelay-debug.apk"
-  echo "APK kopiert nach: $ORIG_DIR/NexusRelay-debug.apk"
+  if cp "$APK_PATH" "$ORIG_DIR/NexusRelay-debug.apk" 2>/dev/null; then
+    echo "APK kopiert nach: $ORIG_DIR/NexusRelay-debug.apk"
+  fi
 fi
 
-if [ -d "$HOME/storage/downloads" ]; then
-  cp "$APK_PATH" "$HOME/storage/downloads/NexusRelay-debug.apk"
-  echo "Kopie im Download-Ordner: $HOME/storage/downloads/NexusRelay-debug.apk"
+if [ "${NEXUS_NO_APK_COPY:-0}" -ne 1 ] && [ -d "$HOME/storage/downloads" ]; then
+  if cp "$APK_PATH" "$HOME/storage/downloads/NexusRelay-debug.apk" 2>/dev/null; then
+    echo "Kopie im Download-Ordner: $HOME/storage/downloads/NexusRelay-debug.apk"
+  fi
 fi
-echo "Installieren über Dateimanager oder: termux-open \"$ORIG_DIR/NexusRelay-debug.apk\""
+FINAL_APK_HINT="$ORIG_DIR/NexusRelay-debug.apk"
+[ -f "$FINAL_APK_HINT" ] || FINAL_APK_HINT="$PWD/$APK_PATH"
+echo "Installieren über Dateimanager oder: termux-open \"$FINAL_APK_HINT\""
 echo "================================================="

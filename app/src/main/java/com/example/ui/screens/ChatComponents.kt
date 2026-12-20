@@ -29,6 +29,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
@@ -54,6 +55,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -79,6 +81,8 @@ import com.example.R
 import com.example.data.local.AiProviderEntity
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatSessionEntity
+import com.example.data.local.WebAiProfileEntity
+import com.example.web.HeadlessWebState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -87,12 +91,19 @@ import java.util.Locale
 fun ChatTopHeader(
     providers: List<AiProviderEntity>,
     activeProvider: AiProviderEntity?,
+    webProfiles: List<WebAiProfileEntity>,
+    activeWebProfile: WebAiProfileEntity?,
+    isHeadlessWebMode: Boolean,
+    headlessState: HeadlessWebState,
     estimatedTokens: Int,
     showHistoryButton: Boolean,
     hasMessages: Boolean,
     onOpenHistory: () -> Unit,
     onNewChat: () -> Unit,
     onSelectProvider: (Long) -> Unit,
+    onSelectWebProfile: (Long) -> Unit,
+    onReloadHeadlessWeb: () -> Unit,
+    onOpenWebControl: () -> Unit,
     onExportMarkdown: () -> Unit,
     onOpenTermuxExport: () -> Unit,
     onOpenVault: () -> Unit
@@ -126,25 +137,35 @@ fun ChatTopHeader(
                 }
 
                 Box(modifier = Modifier.weight(1f)) {
+                    val chipText = if (isHeadlessWebMode) {
+                        activeWebProfile?.let { "Web-Auto: ${it.name}" } ?: "Web-Auto wählen"
+                    } else {
+                        activeProvider?.let { "${it.name} · ${it.modelId}" } ?: "Kein Endpunkt gewählt"
+                    }
+
                     AssistChip(
                         onClick = { providerMenuExpanded = true },
                         label = {
                             Text(
-                                text = activeProvider?.let { "${it.name} · ${it.modelId}" }
-                                    ?: "Kein Endpunkt gewählt",
+                                text = chipText,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         },
                         leadingIcon = {
                             Icon(
-                                imageVector = Icons.Outlined.SmartToy,
+                                imageVector = if (isHeadlessWebMode) Icons.Default.Language else Icons.Outlined.SmartToy,
                                 contentDescription = null,
+                                tint = if (isHeadlessWebMode) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(18.dp)
                             )
                         },
                         colors = AssistChipDefaults.assistChipColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                            containerColor = if (isHeadlessWebMode) {
+                                MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            }
                         ),
                         modifier = Modifier.testTag("provider_selector_chip")
                     )
@@ -153,12 +174,64 @@ fun ChatTopHeader(
                         expanded = providerMenuExpanded,
                         onDismissRequest = { providerMenuExpanded = false }
                     ) {
-                        providers.forEach { provider ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "UNSICHTBARE WEB-KI (IM HINTERGRUND)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.tertiary
+                                )
+                            },
+                            enabled = false,
+                            onClick = {}
+                        )
+                        webProfiles.forEach { webProfile ->
+                            val isSelected = isHeadlessWebMode && activeWebProfile?.id == webProfile.id
                             DropdownMenuItem(
                                 text = {
                                     Column {
                                         Text(
-                                            text = "${provider.name} (${provider.apiDialect})",
+                                            text = if (isSelected) "✓ ${webProfile.name}" else webProfile.name,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = if (isSelected) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = "Autonomer WebView · ${webProfile.url}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Language, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
+                                },
+                                onClick = {
+                                    onSelectWebProfile(webProfile.id)
+                                    providerMenuExpanded = false
+                                }
+                            )
+                        }
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "DIREKTE API-ENDPUNKTE",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            enabled = false,
+                            onClick = {}
+                        )
+                        providers.forEach { provider ->
+                            val isSelected = !isHeadlessWebMode && activeProvider?.id == provider.id
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(
+                                            text = if (isSelected) "✓ ${provider.name} (${provider.apiDialect})" else "${provider.name} (${provider.apiDialect})",
                                             style = MaterialTheme.typography.titleSmall
                                         )
                                         Text(
@@ -227,7 +300,59 @@ fun ChatTopHeader(
                 }
             }
 
-            if (activeProvider != null && hasMessages) {
+            if (isHeadlessWebMode && activeWebProfile != null) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 8.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Hintergrund-WebView: ${headlessState.phaseLabel}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = onReloadHeadlessWeb,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("headless_reload_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Web-KI im Hintergrund neu laden",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onOpenWebControl,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("headless_open_web_tab_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Language,
+                                contentDescription = "Webseite bei Bedarf sichtbar öffnen",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    if (headlessState.loadProgress in 1..99) {
+                        LinearProgressIndicator(
+                            progress = { headlessState.loadProgress / 100f },
+                            color = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.dp)
+                        )
+                    }
+                }
+            } else if (activeProvider != null && hasMessages) {
                 Text(
                     text = "Dialekt: ${activeProvider.apiDialect} · Kontext: ~$estimatedTokens / ${activeProvider.contextTokenBudget} Tokens",
                     style = MaterialTheme.typography.labelSmall,
@@ -281,6 +406,16 @@ fun SessionSidebarContent(
             onValueChange = onSearchQueryChange,
             singleLine = true,
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Chats durchsuchen") },
+            trailingIcon = if (searchQuery.isNotEmpty()) {
+                {
+                    IconButton(
+                        onClick = { onSearchQueryChange("") },
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Icon(Icons.Default.Clear, contentDescription = "Suche leeren")
+                    }
+                }
+            } else null,
             placeholder = { Text("Chats & Inhalte durchsuchen…") },
             modifier = Modifier
                 .fillMaxWidth()
@@ -375,6 +510,8 @@ fun SessionSidebarContent(
 @Composable
 fun ChatEmptyState(
     activeProvider: AiProviderEntity?,
+    activeWebProfile: WebAiProfileEntity? = null,
+    isHeadlessWebMode: Boolean = false,
     onQuickPrompt: (String) -> Unit,
     onOpenCatalog: () -> Unit,
     onOpenWebControl: () -> Unit,
@@ -457,11 +594,17 @@ fun ChatEmptyState(
                 modifier = Modifier.widthIn(max = 580.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val activeLabel = when {
+                    isHeadlessWebMode && activeWebProfile != null ->
+                        "Aktiv (unsichtbare Web-KI): ${activeWebProfile.name}"
+                    activeProvider != null ->
+                        "Aktiv: ${activeProvider.name} (${activeProvider.modelId})"
+                    else -> "Schnellstart-Prompts"
+                }
                 Text(
-                    text = activeProvider?.let { "Aktiv: ${it.name} (${it.modelId})" }
-                        ?: "Schnellstart-Prompts",
+                    text = activeLabel,
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
+                    color = if (isHeadlessWebMode) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
                 )
                 val starters = listOf(
                     "Analysiere die Vor- und Nachteile lokaler LLMs auf Android/Termux.",
@@ -505,11 +648,14 @@ fun ChatEmptyState(
 fun ChatMessageBubble(
     message: ChatMessageEntity,
     isStreaming: Boolean,
+    needsWebLoginAction: Boolean = false,
     onCopy: () -> Unit,
     onCodeCopied: () -> Unit,
+    onCodeCopyFailed: (String) -> Unit = {},
     onRetry: () -> Unit,
     onRegenerate: () -> Unit,
-    onEditPrompt: () -> Unit
+    onEditPrompt: () -> Unit,
+    onOpenWebControl: () -> Unit = {}
 ) {
     val isUser = message.role == ChatMessageEntity.ROLE_USER
     val alignment = if (isUser) Alignment.End else Alignment.Start
@@ -615,8 +761,26 @@ fun ChatMessageBubble(
                     RichMarkdownMessage(
                         rawText = message.content,
                         textColor = contentColor,
-                        onCodeCopied = onCodeCopied
+                        onCodeCopied = onCodeCopied,
+                        onCodeCopyFailed = onCodeCopyFailed
                     )
+                }
+                if (message.isError && needsWebLoginAction) {
+                    Spacer(Modifier.height(10.dp))
+                    FilledTonalButton(
+                        onClick = onOpenWebControl,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("open_web_recovery_${message.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Language,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Im Web-Tab öffnen & anmelden")
+                    }
                 }
             }
         }
@@ -626,7 +790,8 @@ fun ChatMessageBubble(
 @Composable
 fun StreamingMessageBubble(
     content: String,
-    modelLabel: String
+    modelLabel: String,
+    phaseHint: String? = null
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "stream_pulse")
     val pulseAlpha by infiniteTransition.animateFloat(
@@ -664,7 +829,7 @@ fun StreamingMessageBubble(
                 Spacer(Modifier.height(6.dp))
                 if (content.isEmpty()) {
                     Text(
-                        text = "Verbinde mit KI-Endpunkt…",
+                        text = phaseHint ?: "Verbinde mit KI-Endpunkt…",
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )

@@ -40,6 +40,7 @@ object TermuxScriptExporter {
     const val ASSET_CORE_BUNDLE = "termux_core_bundle.tar.gz"
     const val ASSET_MEDIA_BUNDLE = "termux_media_bundle.tar.gz"
     const val FILE_COMPILE_SCRIPT = "compile_android_termux.sh"
+    const val FILE_ALL_IN_ONE_SCRIPT = "nexusrelay_all_in_one.sh"
     private const val ASSET_MANIFEST = "termux_bundle_manifest.txt"
 
     suspend fun loadExportInfo(context: Context): TermuxExportInfo = withContext(Dispatchers.IO) {
@@ -90,25 +91,29 @@ object TermuxScriptExporter {
             context.assets.open(assetName).use { raw ->
                 GZIPInputStream(BufferedInputStream(raw)).use { gzip ->
                     val header = ByteArray(512)
+                    var paxPathOverride: String? = null
                     while (true) {
                         val readHeader = readFully(gzip, header)
                         if (readHeader < 512 || isZeroBlock(header)) break
 
-                        val entryPath = parseTarPath(header)
+                        val typeFlag = header[156].toInt().toChar()
                         val entrySize = parseTarSize(header)
 
+                        if (typeFlag == 'x') {
+                            val paxBytes = readTarEntryBytes(gzip, entrySize)
+                            paxPathOverride = parsePaxPayloadForPath(paxBytes)
+                            continue
+                        } else if (typeFlag == 'g') {
+                            val paddedSize = ((entrySize + 511L) / 512L) * 512L
+                            skipFully(gzip, paddedSize)
+                            continue
+                        }
+
+                        val entryPath = paxPathOverride ?: parseTarPath(header)
+                        paxPathOverride = null
+
                         if (entryPath == targetPath) {
-                            val out = ByteArrayOutputStream(entrySize.toInt().coerceAtLeast(0))
-                            val buf = ByteArray(4096)
-                            var remaining = entrySize
-                            while (remaining > 0) {
-                                val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                                val n = gzip.read(buf, 0, toRead)
-                                if (n <= 0) break
-                                out.write(buf, 0, n)
-                                remaining -= n
-                            }
-                            return@use out.toByteArray()
+                            return@use readTarEntryBytes(gzip, entrySize)
                         } else {
                             val paddedSize = ((entrySize + 511L) / 512L) * 512L
                             skipFully(gzip, paddedSize)
@@ -134,17 +139,32 @@ object TermuxScriptExporter {
         return String.format(Locale.GERMAN, "%.2f MB", mb)
     }
 
-    private fun listTarEntries(tarGzBytes: ByteArray, fromMediaBundle: Boolean): List<ProjectBundleFile> {
+    internal fun listTarEntries(tarGzBytes: ByteArray, fromMediaBundle: Boolean): List<ProjectBundleFile> {
         val list = mutableListOf<ProjectBundleFile>()
         runCatching {
             GZIPInputStream(tarGzBytes.inputStream()).use { gzip ->
                 val header = ByteArray(512)
+                var paxPathOverride: String? = null
                 while (true) {
                     val readHeader = readFully(gzip, header)
                     if (readHeader < 512 || isZeroBlock(header)) break
 
-                    val entryPath = parseTarPath(header)
+                    val typeFlag = header[156].toInt().toChar()
                     val entrySize = parseTarSize(header)
+
+                    if (typeFlag == 'x') {
+                        val paxBytes = readTarEntryBytes(gzip, entrySize)
+                        paxPathOverride = parsePaxPayloadForPath(paxBytes)
+                        continue
+                    } else if (typeFlag == 'g') {
+                        val paddedSize = ((entrySize + 511L) / 512L) * 512L
+                        skipFully(gzip, paddedSize)
+                        continue
+                    }
+
+                    val entryPath = paxPathOverride ?: parseTarPath(header)
+                    paxPathOverride = null
+
                     val paddedSize = ((entrySize + 511L) / 512L) * 512L
                     skipFully(gzip, paddedSize)
 
@@ -166,6 +186,43 @@ object TermuxScriptExporter {
             }
         }
         return list
+    }
+
+    internal fun parsePaxPayloadForPath(payload: ByteArray): String? {
+        var offset = 0
+        while (offset < payload.size) {
+            val spaceIdx = (offset until payload.size).firstOrNull { payload[it] == ' '.code.toByte() } ?: break
+            val lenStr = String(payload, offset, spaceIdx - offset, StandardCharsets.US_ASCII).trim()
+            val recordLen = lenStr.toIntOrNull() ?: break
+            if (recordLen <= 0 || offset + recordLen > payload.size) break
+            val contentStart = spaceIdx + 1
+            val contentLen = (recordLen - (spaceIdx - offset) - 1).coerceAtLeast(0)
+            val record = String(payload, contentStart, contentLen, StandardCharsets.UTF_8)
+                .removeSuffix("\n")
+            if (record.startsWith("path=")) {
+                return record.removePrefix("path=")
+            }
+            offset += recordLen
+        }
+        return null
+    }
+
+    private fun readTarEntryBytes(gzip: GZIPInputStream, entrySize: Long): ByteArray {
+        val out = ByteArrayOutputStream(entrySize.toInt().coerceAtLeast(0))
+        val buf = ByteArray(4096)
+        var remaining = entrySize
+        while (remaining > 0) {
+            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+            val n = gzip.read(buf, 0, toRead)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            remaining -= n
+        }
+        val remPadding = ((512L - (entrySize % 512L)) % 512L)
+        if (remPadding > 0L) {
+            skipFully(gzip, remPadding)
+        }
+        return out.toByteArray()
     }
 
     private fun classifyFile(path: String, fromMedia: Boolean): ProjectFileCategory {
@@ -248,6 +305,195 @@ object TermuxScriptExporter {
             coreBase64 = coreB64,
             mediaBase64 = mediaB64
         )
+    }
+
+    suspend fun buildAllInOneScript(context: Context): String = withContext(Dispatchers.IO) {
+        val coreBytes = context.assets.open(ASSET_CORE_BUNDLE).use { it.readBytes() }
+        val mediaBytes = context.assets.open(ASSET_MEDIA_BUNDLE).use { it.readBytes() }
+        val coreB64 = Base64.encodeToString(coreBytes, Base64.DEFAULT).trim()
+        val mediaB64 = Base64.encodeToString(mediaBytes, Base64.DEFAULT).trim()
+        val compileScript = runCatching {
+            extractEntryBytesByPath(context, FILE_COMPILE_SCRIPT, fromMediaBundle = false)
+                ?.let { String(it, StandardCharsets.UTF_8) }
+        }.getOrNull().orEmpty()
+        assembleAllInOneScript(
+            coreBase64 = coreB64,
+            mediaBase64 = mediaB64,
+            embeddedCompileScript = compileScript
+        )
+    }
+
+    internal fun assembleAllInOneScript(
+        coreBase64: String,
+        mediaBase64: String,
+        embeddedCompileScript: String
+    ): String = buildString {
+        appendLine("#!/data/data/com.termux/files/usr/bin/bash")
+        appendLine("set -euo pipefail")
+        appendLine("trap 'echo \"[FEHLER] All-in-One Termux-Lauf abgebrochen in Zeile \$LINENO.\" >&2' ERR")
+        appendLine()
+        appendLine("EXTRACT_ONLY=0")
+        appendLine("BUILD_ONLY=0")
+        appendLine("NO_APK_COPY=0")
+        appendLine("TARGET_DIR=\"\$PWD\"")
+        appendLine()
+        appendLine("print_help() {")
+        appendLine("  cat <<'HELP_EOF'")
+        appendLine("NexusRelay – All-in-One Termux Setup & Android APK-Build")
+        appendLine()
+        appendLine("Aufruf:")
+        appendLine("  bash nexusrelay_all_in_one.sh [OPTIONEN]")
+        appendLine()
+        appendLine("Optionen:")
+        appendLine("  --target <ordner>   Zielordner für Projektdateien (Standard: aktueller Ordner)")
+        appendLine("  --extract-only      Nur Projektdateien entpacken, APK-Build überspringen")
+        appendLine("  --build-only        Entpacken überspringen, nur vorhandenen Ordner kompilieren")
+        appendLine("  --no-apk-copy       APK nicht zusätzlich in ~/storage/downloads kopieren")
+        appendLine("  -h, --help          Diese Hilfe anzeigen")
+        appendLine("HELP_EOF")
+        appendLine("}")
+        appendLine()
+        appendLine("while [ \"\$#\" -gt 0 ]; do")
+        appendLine("  case \"\$1\" in")
+        appendLine("    --extract-only) EXTRACT_ONLY=1 ;;")
+        appendLine("    --build-only) BUILD_ONLY=1 ;;")
+        appendLine("    --no-apk-copy) NO_APK_COPY=1 ;;")
+        appendLine("    --target)")
+        appendLine("      shift")
+        appendLine("      if [ \"\$#\" -eq 0 ] || [ -z \"\$1\" ]; then")
+        appendLine("        echo \"[FEHLER] Option --target erwartet einen Verzeichnispfad.\" >&2")
+        appendLine("        exit 1")
+        appendLine("      fi")
+        appendLine("      TARGET_DIR=\"\$1\"")
+        appendLine("      ;;")
+        appendLine("    -h|--help)")
+        appendLine("      print_help")
+        appendLine("      exit 0")
+        appendLine("      ;;")
+        appendLine("    *)")
+        appendLine("      echo \"[FEHLER] Unbekannte Option: \$1\" >&2")
+        appendLine("      print_help")
+        appendLine("      exit 1")
+        appendLine("      ;;")
+        appendLine("  esac")
+        appendLine("  shift")
+        appendLine("done")
+        appendLine()
+        appendLine("if [ \"\$EXTRACT_ONLY\" -eq 1 ] && [ \"\$BUILD_ONLY\" -eq 1 ]; then")
+        appendLine("  echo \"[FEHLER] --extract-only und --build-only schließen sich gegenseitig aus.\" >&2")
+        appendLine("  exit 1")
+        appendLine("fi")
+        appendLine()
+        appendLine("echo \"=================================================\"")
+        appendLine("echo \" NexusRelay – All-in-One Termux Setup & Build\"")
+        appendLine("echo \"=================================================\"")
+        appendLine("mkdir -p \"\$TARGET_DIR\"")
+        appendLine("cd \"\$TARGET_DIR\"")
+        appendLine("echo \"Arbeitsordner: \$PWD\"")
+        appendLine()
+        appendLine("PREFIX_DIR=\"\${PREFIX:-/data/data/com.termux/files/usr}\"")
+        appendLine("export PATH=\"\$PREFIX_DIR/bin:\$PATH\"")
+        appendLine("export DEBIAN_FRONTEND=noninteractive")
+        appendLine()
+        appendLine("ensure_termux_base_tools() {")
+        appendLine("  local needed=()")
+        appendLine("  local cmd")
+        appendLine("  for cmd in base64 tar gzip mkdir chmod find wc; do")
+        appendLine("    command -v \"\$cmd\" >/dev/null 2>&1 || needed+=(\"\$cmd\")")
+        appendLine("  done")
+        appendLine("  [ \"\${#needed[@]}\" -eq 0 ] && return 0")
+        appendLine()
+        appendLine("  if ! command -v pkg >/dev/null 2>&1 && ! command -v apt-get >/dev/null 2>&1; then")
+        appendLine("    echo \"[FEHLER] Fehlende Werkzeuge: \${needed[*]}\" >&2")
+        appendLine("    exit 1")
+        appendLine("  fi")
+        appendLine("  echo \"Installiere fehlende Basis-Tools (\${needed[*]})...\"")
+        appendLine("  if command -v apt-get >/dev/null 2>&1 && apt-get install -y --no-install-recommends coreutils tar gzip findutils >/dev/null 2>&1; then")
+        appendLine("    return 0")
+        appendLine("  fi")
+        appendLine("  if command -v pkg >/dev/null 2>&1 && pkg update -y && pkg install -y coreutils tar gzip findutils; then")
+        appendLine("    return 0")
+        appendLine("  fi")
+        appendLine("  echo \"Standard-Mirror fehlerhaft – versuche Ausweich-Mirrors...\"")
+        appendLine("  local sources_file=\"\$PREFIX_DIR/etc/apt/sources.list\"")
+        appendLine("  [ -f \"\$sources_file\" ] && [ ! -f \"\${sources_file}.nexus_bak\" ] && cp \"\$sources_file\" \"\${sources_file}.nexus_bak\" || true")
+        appendLine("  local m")
+        appendLine("  for m in \"https://packages-cf.termux.dev/apt/termux-main\" \"https://packages.termux.dev/apt/termux-main\" \"https://mirror.fcix.net/termux/termux-main\" \"https://grimler.se/termux/termux-main\" \"https://ftp.fau.de/termux/apt/termux-main\"; do")
+        appendLine("    mkdir -p \"\$(dirname \"\$sources_file\")\"")
+        appendLine("    printf 'deb %s stable main\\n' \"\$m\" > \"\$sources_file\"")
+        appendLine("    if apt-get update -o Dir::Etc::sourceparts=/dev/null -o Acquire::Retries=2 -y && apt-get install -y --no-install-recommends -o Dir::Etc::sourceparts=/dev/null coreutils tar gzip findutils; then")
+        appendLine("      return 0")
+        appendLine("    fi")
+        appendLine("  done")
+        appendLine("  echo \"[FEHLER] Basis-Tools konnten nicht installiert werden. Tipp: termux-change-repo\" >&2")
+        appendLine("  exit 1")
+        appendLine("}")
+        appendLine()
+        appendLine("ensure_termux_base_tools")
+        appendLine()
+        appendLine("if [ \"\$BUILD_ONLY\" -eq 0 ]; then")
+        appendLine("  if [ -f \"settings.gradle.kts\" ] || [ -f \"app/build.gradle.kts\" ]; then")
+        appendLine("    BACKUP_DIR=\".nexusrelay_backup_\$(date +%Y%m%d_%H%M%S)\"")
+        appendLine("    mkdir -p \"\$BACKUP_DIR\"")
+        appendLine("    for item in settings.gradle.kts build.gradle.kts gradle.properties compile_android_termux.sh app gradle metadata.json; do")
+        appendLine("      [ -e \"\$item\" ] && cp -r \"\$item\" \"\$BACKUP_DIR/\"")
+        appendLine("    done")
+        appendLine("    echo \"Backup erstellt unter: \$BACKUP_DIR\"")
+        appendLine("  fi")
+        appendLine()
+        appendLine("  echo \"[1/3] Entpacke Quellcode, Gradle-Konfiguration & Skripte...\"")
+        appendLine("  base64 -d <<'NEXUS_CORE_TAR_GZ_B64' | tar -xzf - --no-same-owner -C .")
+        appendLine(coreBase64)
+        appendLine("NEXUS_CORE_TAR_GZ_B64")
+        appendLine()
+        appendLine("  rm -f app/src/main/res/drawable/nexus_relay_icon_1797371408617.xml \\")
+        appendLine("        app/src/main/res/drawable/img_nexus_hero_1797371409949.xml \\")
+        appendLine("        app/src/main/res/mipmap-anydpi/ic_launcher.xml \\")
+        appendLine("        app/src/main/res/mipmap-anydpi/ic_launcher_round.xml")
+        appendLine()
+        appendLine("  echo \"[2/3] Entpacke Original-Icons & Medien-Ressourcen...\"")
+        appendLine("  base64 -d <<'NEXUS_MEDIA_TAR_GZ_B64' | tar -xzf - --no-same-owner -C .")
+        appendLine(mediaBase64)
+        appendLine("NEXUS_MEDIA_TAR_GZ_B64")
+        appendLine()
+        if (embeddedCompileScript.isNotBlank()) {
+            appendLine("  cat <<'NEXUS_COMPILE_SCRIPT_EOF' > compile_android_termux.sh")
+            appendLine(embeddedCompileScript.trimEnd('\n'))
+            appendLine("NEXUS_COMPILE_SCRIPT_EOF")
+        }
+        appendLine("  [ -f \"compile_android_termux.sh\" ] && chmod +x compile_android_termux.sh")
+        appendLine()
+        appendLine("  REQUIRED_FILES=(")
+        appendLine("    \"settings.gradle.kts\"")
+        appendLine("    \"build.gradle.kts\"")
+        appendLine("    \"app/build.gradle.kts\"")
+        appendLine("    \"compile_android_termux.sh\"")
+        appendLine("    \"app/src/main/AndroidManifest.xml\"")
+        appendLine("    \"app/src/main/java/com/example/MainActivity.kt\"")
+        appendLine("  )")
+        appendLine("  for f in \"\${REQUIRED_FILES[@]}\"; do")
+        appendLine("    if [ ! -s \"\$f\" ]; then")
+        appendLine("      echo \"[FEHLER] Pflichtdatei fehlt oder ist leer: \$f\" >&2")
+        appendLine("      exit 1")
+        appendLine("    fi")
+        appendLine("  done")
+        appendLine("  TOTAL_COUNT=\$(find . -maxdepth 8 -type f ! -path './.nexusrelay_backup_*' | wc -l)")
+        appendLine("  echo \"[OK] \$TOTAL_COUNT Projektdateien entpackt und geprüft.\"")
+        appendLine("fi")
+        appendLine()
+        appendLine("if [ \"\$EXTRACT_ONLY\" -eq 1 ]; then")
+        appendLine("  echo \"[FERTIG] Nur Entpacken gewählt (--extract-only). Starte Build später mit: bash compile_android_termux.sh\"")
+        appendLine("  exit 0")
+        appendLine("fi")
+        appendLine()
+        appendLine("if [ ! -f \"compile_android_termux.sh\" ]; then")
+        appendLine("  echo \"[FEHLER] compile_android_termux.sh wurde nicht gefunden.\" >&2")
+        appendLine("  exit 1")
+        appendLine("fi")
+        appendLine()
+        appendLine("echo \"[3/3] Starte automatischen Android-SDK-, aapt2-, Signierungs- & APK-Build...\"")
+        appendLine("export NEXUS_NO_APK_COPY=\"\$NO_APK_COPY\"")
+        appendLine("bash \"./compile_android_termux.sh\"")
     }
 
     private fun assembleScript(

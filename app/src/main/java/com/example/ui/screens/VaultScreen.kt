@@ -652,7 +652,9 @@ private fun ProviderVaultCard(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isKeyInvalidated = decryptStatus is DecryptStatus.KeyInvalidated
     val isCorrupted = decryptStatus is DecryptStatus.Corrupted
+    val isKeyBroken = isKeyInvalidated || isCorrupted
     val hasKey = decryptStatus is DecryptStatus.Success
     val isTesting = testState is ConnectionTestState.Testing && testState.providerId == provider.id
 
@@ -715,7 +717,7 @@ private fun ProviderVaultCard(
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = when {
-                        isCorrupted -> MaterialTheme.colorScheme.errorContainer
+                        isKeyBroken -> MaterialTheme.colorScheme.errorContainer
                         hasKey -> MaterialTheme.colorScheme.tertiaryContainer
                         else -> MaterialTheme.colorScheme.surfaceContainerHigh
                     }
@@ -726,7 +728,7 @@ private fun ProviderVaultCard(
                     ) {
                         Icon(
                             imageVector = when {
-                                isCorrupted -> Icons.Default.Warning
+                                isKeyBroken -> Icons.Default.Warning
                                 hasKey -> Icons.Default.Lock
                                 else -> Icons.Default.Key
                             },
@@ -735,10 +737,11 @@ private fun ProviderVaultCard(
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            text = when {
-                                isCorrupted -> "Schlüssel defekt"
-                                hasKey -> "Keystore"
-                                else -> "Ohne Key"
+                            text = when (decryptStatus) {
+                                is DecryptStatus.KeyInvalidated -> "Key ungültig"
+                                is DecryptStatus.Corrupted -> "Schlüssel defekt"
+                                is DecryptStatus.Success -> "Keystore"
+                                is DecryptStatus.Empty -> "Ohne Key"
                             },
                             style = MaterialTheme.typography.labelMedium
                         )
@@ -769,6 +772,20 @@ private fun ProviderVaultCard(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
+            }
+
+            if (decryptStatus is DecryptStatus.KeyInvalidated) {
+                Text(
+                    text = "Keystore-Schlüssel nach Biometrie-/PIN-Änderung invalidiert. Bitte Key über Bearbeiten neu speichern.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            } else if (decryptStatus is DecryptStatus.Corrupted) {
+                Text(
+                    text = "Entschlüsselungsfehler: ${decryptStatus.reason}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
             }
 
             OutlinedButton(

@@ -27,6 +27,7 @@ class AppPreferencesRepository(private val context: Context) {
         val FLAG_SECURE_ENABLED = booleanPreferencesKey("flag_secure_enabled")
         val THIRD_PARTY_COOKIES_ALLOWED = booleanPreferencesKey("third_party_cookies_allowed")
         val CACHED_LIVE_CATALOG_JSON = stringPreferencesKey("cached_live_catalog_json")
+        val CHAT_TARGET_MODE = stringPreferencesKey("chat_target_mode")
     }
 
     val themePreference: Flow<ThemePreference> = context.dataStore.data.map { prefs ->
@@ -71,6 +72,10 @@ class AppPreferencesRepository(private val context: Context) {
 
     val cachedLiveCatalogJson: Flow<String> = context.dataStore.data.map { prefs ->
         prefs[Keys.CACHED_LIVE_CATALOG_JSON] ?: ""
+    }
+
+    val chatTargetMode: Flow<String> = context.dataStore.data.map { prefs ->
+        prefs[Keys.CHAT_TARGET_MODE] ?: MODE_API
     }
 
     suspend fun setThemePreference(preference: ThemePreference) {
@@ -133,5 +138,16 @@ class AppPreferencesRepository(private val context: Context) {
         context.dataStore.edit { prefs ->
             prefs[Keys.CACHED_LIVE_CATALOG_JSON] = json
         }
+    }
+
+    suspend fun setChatTargetMode(mode: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.CHAT_TARGET_MODE] = mode
+        }
+    }
+
+    companion object {
+        const val MODE_API = "API"
+        const val MODE_WEB_HEADLESS = "WEB_HEADLESS"
     }
 }

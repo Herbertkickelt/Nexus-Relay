@@ -3,23 +3,25 @@ package com.example.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Message
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
-import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import java.io.ByteArrayInputStream
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -41,6 +43,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.FactCheck
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -49,7 +52,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.FactCheck
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tune
@@ -74,31 +76,33 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.security.ClipboardHelper
 import com.example.security.UrlValidator
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.WebControllerViewModel
 import com.example.web.NexusJsBridge
 import com.example.web.WebBridgeEngine
+import com.example.web.WebProfileHelper
 import kotlinx.coroutines.launch
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -124,7 +128,6 @@ fun WebControlScreen(
     val domDetection by viewModel.domDetection.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var showSelectorDialog by remember { mutableStateOf(false) }
     var showJsConsole by remember { mutableStateOf(false) }
@@ -161,13 +164,29 @@ fun WebControlScreen(
     val currentTabId = activeTab?.id
     val currentTabUrl = activeTab?.currentUrl.orEmpty()
     val pendingLoadUrl = activeTab?.pendingLoadUrl
+    val isCurrentIncognito = activeTab?.isIncognito == true
+    val hasStandardTabs = tabs.any { !it.isIncognito }
 
-    val currentWebView = remember(currentTabId, renderRecoveryCount) {
+    val latestProfile by rememberUpdatedState(activeProfile)
+    val latestTabId by rememberUpdatedState(currentTabId)
+    val latestIsIncognito by rememberUpdatedState(isCurrentIncognito)
+
+    DisposableEffect(Unit) {
+        onDispose {
+            popupWebView?.stopLoading()
+            popupWebView?.destroy()
+            popupWebView = null
+        }
+    }
+
+    val currentWebView = remember(currentTabId, renderRecoveryCount, isCurrentIncognito) {
         if (currentTabId == null) null
         else {
             val existing = webViewPool[currentTabId]
             if (existing != null && renderRecoveryCount == 0) {
                 (existing.parent as? ViewGroup)?.removeView(existing)
+                val targetProfileName = if (isCurrentIncognito) "Incognito_$currentTabId" else "Default"
+                WebProfileHelper.applyProfile(existing, targetProfileName)
                 existing
             } else {
                 existing?.let {
@@ -180,8 +199,10 @@ fun WebControlScreen(
                         if (renderRecoveryCount > 0) {
                             setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                         }
+                        val targetProfileName = if (isCurrentIncognito) "Incognito_$currentTabId" else "Default"
+                        WebProfileHelper.applyProfile(this, targetProfileName)
                         settings.apply {
-                            javaScriptEnabled = true
+                            javaScriptEnabled = latestProfile?.javaScriptEnabled ?: true
                             domStorageEnabled = true
                             allowFileAccess = false
                             allowContentAccess = false
@@ -192,6 +213,10 @@ fun WebControlScreen(
                             useWideViewPort = true
                             setSupportMultipleWindows(true)
                             javaScriptCanOpenWindowsAutomatically = true
+                            userAgentString = WebProfileHelper.resolveUserAgent(
+                                context = context,
+                                useDesktopUa = latestProfile?.useDesktopUserAgent ?: false
+                            )
                         }
                         webViewPool[currentTabId] = this
                     }
@@ -208,39 +233,48 @@ fun WebControlScreen(
         }
     }
 
-    LaunchedEffect(currentWebView, activeProfile?.javaScriptEnabled, activeProfile?.allowLocalHttp, thirdPartyCookiesAllowed, activeTab?.isIncognito) {
+    LaunchedEffect(
+        currentWebView,
+        activeProfile?.javaScriptEnabled,
+        activeProfile?.allowLocalHttp,
+        thirdPartyCookiesAllowed,
+        isCurrentIncognito,
+        currentTabUrl,
+        hasStandardTabs
+    ) {
         val view = currentWebView ?: return@LaunchedEffect
         val profile = activeProfile
         val jsOn = profile?.javaScriptEnabled ?: true
         val allowHttp = profile?.allowLocalHttp ?: false
-        val isIncog = activeTab?.isIncognito == true
+        val isHttpUrl = currentTabUrl.startsWith("http://", ignoreCase = true)
 
         view.settings.javaScriptEnabled = jsOn
-        view.settings.mixedContentMode = if (allowHttp) {
+        view.settings.mixedContentMode = if (allowHttp && isHttpUrl) {
             WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         } else {
             WebSettings.MIXED_CONTENT_NEVER_ALLOW
         }
-        view.settings.cacheMode = if (isIncog) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+        view.settings.cacheMode = if (isCurrentIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
         if (jsOn) {
             view.removeJavascriptInterface("NexusBridge")
             view.addJavascriptInterface(jsBridge, "NexusBridge")
         } else {
             view.removeJavascriptInterface("NexusBridge")
         }
-        val cm = CookieManager.getInstance()
-        cm.setAcceptCookie(!isIncog)
-        cm.setAcceptThirdPartyCookies(view, !isIncog && thirdPartyCookiesAllowed)
+        WebProfileHelper.configureCookiePolicy(
+            webView = view,
+            isIncognito = isCurrentIncognito,
+            thirdPartyCookiesAllowed = thirdPartyCookiesAllowed,
+            hasActiveStandardWebViews = hasStandardTabs
+        )
     }
 
     LaunchedEffect(currentWebView, activeProfile?.useDesktopUserAgent) {
         val view = currentWebView ?: return@LaunchedEffect
-        val defaultUa = WebSettings.getDefaultUserAgent(context)
-        val targetUa = if (activeProfile?.useDesktopUserAgent == true) {
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        } else {
-            defaultUa
-        }
+        val targetUa = WebProfileHelper.resolveUserAgent(
+            context = context,
+            useDesktopUa = activeProfile?.useDesktopUserAgent == true
+        )
         if (view.settings.userAgentString != targetUa) {
             view.settings.userAgentString = targetUa
         }
@@ -262,6 +296,13 @@ fun WebControlScreen(
         val view = currentWebView ?: return@LaunchedEffect
         val tabId = currentTabId ?: return@LaunchedEffect
         val urlToLoad = pendingLoadUrl ?: return@LaunchedEffect
+        val targetUa = WebProfileHelper.resolveUserAgent(
+            context = context,
+            useDesktopUa = activeProfile?.useDesktopUserAgent == true
+        )
+        if (view.settings.userAgentString != targetUa) {
+            view.settings.userAgentString = targetUa
+        }
         val allowHttp = activeProfile?.allowLocalHttp ?: false
         if (UrlValidator.isSafeWebNavigationUri(urlToLoad, allowHttp)) {
             view.loadUrl(urlToLoad)
@@ -348,13 +389,18 @@ fun WebControlScreen(
                             },
                             trailingIcon = if (tabs.size > 1) {
                                 {
-                                    Icon(
-                                        imageVector = Icons.Default.Close,
-                                        contentDescription = "Tab schließen",
+                                    Box(
+                                        contentAlignment = Alignment.Center,
                                         modifier = Modifier
-                                            .size(16.dp)
+                                            .minimumInteractiveComponentSize()
                                             .clickable { viewModel.closeTab(tab.id) }
-                                    )
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Tab schließen",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
                                 }
                             } else null,
                             modifier = Modifier.testTag("web_tab_${tab.id}")
@@ -558,7 +604,7 @@ fun WebControlScreen(
                     }
                 }
             } else {
-                androidx.compose.runtime.key(currentTabId, renderRecoveryCount) {
+                androidx.compose.runtime.key(currentTabId, renderRecoveryCount, isCurrentIncognito) {
                     AndroidView(
                         factory = {
                             (currentWebView.parent as? ViewGroup)?.removeView(currentWebView)
@@ -569,12 +615,26 @@ fun WebControlScreen(
                                         request: WebResourceRequest?
                                     ): Boolean {
                                         val target = request?.url?.toString()
-                                        val allowHttp = activeProfile?.allowLocalHttp ?: false
+                                        val allowHttp = latestProfile?.allowLocalHttp ?: false
                                         return !UrlValidator.isSafeWebNavigationUri(target, allowHttp)
                                     }
 
+                                    override fun shouldInterceptRequest(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): WebResourceResponse? {
+                                        val urlStr = request?.url?.toString() ?: return null
+                                        val allowHttp = latestProfile?.allowLocalHttp ?: false
+                                        if (request.url.scheme.equals("http", ignoreCase = true) &&
+                                            !UrlValidator.isSafeWebNavigationUri(urlStr, allowHttp)
+                                        ) {
+                                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                        }
+                                        return super.shouldInterceptRequest(view, request)
+                                    }
+
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                        val tabId = currentTabId ?: return
+                                        val tabId = latestTabId ?: return
                                         viewModel.onWebPageStateChanged(
                                             tabId = tabId,
                                             url = url,
@@ -585,7 +645,7 @@ fun WebControlScreen(
                                     }
 
                                     override fun onPageFinished(view: WebView?, url: String?) {
-                                        val tabId = currentTabId ?: return
+                                        val tabId = latestTabId ?: return
                                         viewModel.onWebPageStateChanged(
                                             tabId = tabId,
                                             url = url,
@@ -593,8 +653,10 @@ fun WebControlScreen(
                                             progress = 100,
                                             canGoBack = view?.canGoBack() ?: false
                                         )
-                                        val profile = activeProfile
-                                        if (view != null && profile != null && profile.javaScriptEnabled) {
+                                        val profile = latestProfile
+                                        if (view != null && profile != null && profile.javaScriptEnabled &&
+                                            url?.startsWith("chrome-error://", ignoreCase = true) != true
+                                        ) {
                                             if (profile.onPageFinishedScript.isNotBlank()) {
                                                 val initJs = WebBridgeEngine.buildArbitraryJsScript(profile.onPageFinishedScript)
                                                 view.evaluateJavascript(initJs) { raw ->
@@ -642,6 +704,19 @@ fun WebControlScreen(
                                         }
                                     }
 
+                                    override fun onReceivedSslError(
+                                        view: WebView?,
+                                        handler: SslErrorHandler?,
+                                        error: SslError?
+                                    ) {
+                                        handler?.cancel()
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar(
+                                                "SSL-Zertifikatsfehler: Verbindung aus Sicherheitsgründen blockiert."
+                                            )
+                                        }
+                                    }
+
                                     override fun onRenderProcessGone(
                                         view: WebView?,
                                         detail: RenderProcessGoneDetail?
@@ -657,7 +732,7 @@ fun WebControlScreen(
                                 }
                                 webChromeClient = object : WebChromeClient() {
                                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                        val tabId = currentTabId ?: return
+                                        val tabId = latestTabId ?: return
                                         viewModel.onWebPageStateChanged(
                                             tabId = tabId,
                                             url = view?.url,
@@ -674,7 +749,18 @@ fun WebControlScreen(
                                     ): Boolean {
                                         pendingFileCallback?.onReceiveValue(null)
                                         pendingFileCallback = filePathCallback
-                                        fileChooserLauncher.launch(arrayOf("*/*"))
+                                        val accept = fileChooserParams?.acceptTypes
+                                            ?.map { it.trim() }
+                                            ?.filter { it.isNotBlank() && it.contains("/") }
+                                            ?.takeIf { it.isNotEmpty() }
+                                            ?.toTypedArray()
+                                            ?: arrayOf("*/*")
+                                        runCatching {
+                                            fileChooserLauncher.launch(accept)
+                                        }.onFailure {
+                                            pendingFileCallback?.onReceiveValue(null)
+                                            pendingFileCallback = null
+                                        }
                                         return true
                                     }
 
@@ -685,13 +771,33 @@ fun WebControlScreen(
                                         resultMsg: Message?
                                     ): Boolean {
                                         val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                        popupWebView?.destroy()
+                                        val tabIdForPopup = latestTabId ?: "popup"
+                                        val isIncogPopup = latestIsIncognito
                                         val child = WebView(context).apply {
-                                            settings.javaScriptEnabled = activeProfile?.javaScriptEnabled ?: true
-                                            settings.domStorageEnabled = true
+                                            val profName = if (isIncogPopup) "Incognito_$tabIdForPopup" else "Default"
+                                            WebProfileHelper.applyProfile(this, profName)
+                                            settings.apply {
+                                                javaScriptEnabled = latestProfile?.javaScriptEnabled ?: true
+                                                domStorageEnabled = true
+                                                allowFileAccess = false
+                                                allowContentAccess = false
+                                                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                                javaScriptCanOpenWindowsAutomatically = false
+                                                setSupportMultipleWindows(false)
+                                            }
                                             webViewClient = object : WebViewClient() {
                                                 override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
-                                                    val allowHttp = activeProfile?.allowLocalHttp ?: false
+                                                    val allowHttp = latestProfile?.allowLocalHttp ?: false
                                                     return !UrlValidator.isSafeWebNavigationUri(req?.url?.toString(), allowHttp)
+                                                }
+
+                                                override fun onReceivedSslError(
+                                                    v: WebView?,
+                                                    handler: SslErrorHandler?,
+                                                    error: SslError?
+                                                ) {
+                                                    handler?.cancel()
                                                 }
                                             }
                                             webChromeClient = object : WebChromeClient() {
@@ -763,9 +869,19 @@ fun WebControlScreen(
                             ) {
                                 OutlinedButton(
                                     onClick = {
-                                        clipboardManager.setText(AnnotatedString(replyText))
+                                        val res = ClipboardHelper.copyText(
+                                            context = context,
+                                            label = "NexusRelay Web-Antwort",
+                                            text = replyText,
+                                            isSensitive = false
+                                        )
                                         scope.launch {
-                                            snackbarHostState.showSnackbar("Antwort kopiert.")
+                                            snackbarHostState.showSnackbar(
+                                                res.fold(
+                                                    onSuccess = { "Antwort kopiert." },
+                                                    onFailure = { it.message ?: "Kopieren fehlgeschlagen." }
+                                                )
+                                            )
                                         }
                                     },
                                     modifier = Modifier
@@ -818,7 +934,7 @@ fun WebControlScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.FactCheck,
+                            imageVector = Icons.AutoMirrored.Filled.FactCheck,
                             contentDescription = null,
                             tint = if (det?.hasInput == true) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(16.dp)
@@ -1013,6 +1129,7 @@ fun WebControlScreen(
             onDeleteUserScript = viewModel::deleteUserScript,
             onRunDomInspector = runDomInspector,
             onClearLogs = viewModel::clearJsLogs,
+            onCopyFeedback = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
             onDismiss = { showJsConsole = false }
         )
     }

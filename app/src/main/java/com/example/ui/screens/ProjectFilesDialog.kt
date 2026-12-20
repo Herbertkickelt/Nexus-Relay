@@ -18,14 +18,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Visibility
@@ -52,16 +54,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.export.ProjectBundleFile
 import com.example.export.ProjectFileCategory
 import com.example.export.TermuxExportInfo
 import com.example.export.TermuxScriptExporter
+import com.example.security.ClipboardHelper
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.Dispatchers
@@ -75,7 +76,6 @@ fun ProjectFilesDownloadDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
     var selectedCategory by remember { mutableStateOf(ProjectFileCategory.ALL) }
@@ -161,6 +161,28 @@ fun ProjectFilesDownloadDialog(
         }
     }
 
+    val saveAllInOneLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/x-shellscript")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val result = runCatching {
+                    val script = TermuxScriptExporter.buildAllInOneScript(context)
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { stream ->
+                            stream.write(script.toByteArray(StandardCharsets.UTF_8))
+                        } ?: error("Zieldatei konnte nicht geöffnet werden.")
+                    }
+                }
+                result.onSuccess {
+                    snackbarHostState.showSnackbar("nexusrelay_all_in_one.sh gespeichert.")
+                }.onFailure { err ->
+                    snackbarHostState.showSnackbar("Fehler: ${err.localizedMessage ?: "Unbekannt"}")
+                }
+            }
+        }
+    }
+
     val filteredFiles = remember(exportInfo.files, selectedCategory, searchQuery) {
         val q = searchQuery.trim().lowercase()
         exportInfo.files.filter { file ->
@@ -192,11 +214,22 @@ fun ProjectFilesDownloadDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
+                Button(
+                    onClick = { saveAllInOneLauncher.launch(TermuxScriptExporter.FILE_ALL_IN_ONE_SCRIPT) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("all_files_download_all_in_one_button")
+                ) {
+                    Icon(Icons.Default.RocketLaunch, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("nexusrelay_all_in_one.sh (Setup + APK-Build)")
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Button(
+                    OutlinedButton(
                         onClick = { saveShellLauncher.launch("setup_nexusrelay.sh") },
                         modifier = Modifier
                             .weight(1f)
@@ -257,6 +290,16 @@ fun ProjectFilesDownloadDialog(
                     onValueChange = { searchQuery = it },
                     singleLine = true,
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Dateien filtern") },
+                    trailingIcon = if (searchQuery.isNotEmpty()) {
+                        {
+                            IconButton(
+                                onClick = { searchQuery = "" },
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Icon(Icons.Default.Clear, contentDescription = "Suche leeren")
+                            }
+                        }
+                    } else null,
                     placeholder = { Text("Datei oder Pfad suchen…") },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -352,10 +395,20 @@ fun ProjectFilesDownloadDialog(
             confirmButton = {
                 Button(
                     onClick = {
-                        clipboardManager.setText(AnnotatedString(content))
+                        val copyRes = ClipboardHelper.copyText(
+                            context = context,
+                            label = file.fileName,
+                            text = content,
+                            isSensitive = false
+                        )
                         previewFileAndText = null
                         scope.launch {
-                            snackbarHostState.showSnackbar("${file.fileName} in Zwischenablage kopiert.")
+                            snackbarHostState.showSnackbar(
+                                copyRes.fold(
+                                    onSuccess = { "${file.fileName} in Zwischenablage kopiert." },
+                                    onFailure = { it.message ?: "Datei für Zwischenablage zu groß." }
+                                )
+                            )
                         }
                     }
                 ) {
@@ -383,7 +436,7 @@ private fun ProjectBundleFileRow(
         ProjectFileCategory.KOTLIN -> Icons.Default.Code
         ProjectFileCategory.MEDIA -> Icons.Default.Image
         ProjectFileCategory.GRADLE -> Icons.Default.Settings
-        else -> Icons.Default.InsertDriveFile
+        else -> Icons.AutoMirrored.Filled.InsertDriveFile
     }
 
     Card(

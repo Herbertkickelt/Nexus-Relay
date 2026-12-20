@@ -32,7 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -45,9 +45,10 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import com.example.security.ClipboardHelper
 import com.example.ui.theme.JetBrainsMonoFontFamily
 
-private sealed interface MarkdownBlock {
+internal sealed interface MarkdownBlock {
     data class Thinking(val text: String) : MarkdownBlock
     data class CodeBlock(val language: String, val code: String) : MarkdownBlock
     data class Prose(val text: String) : MarkdownBlock
@@ -58,10 +59,11 @@ fun RichMarkdownMessage(
     rawText: String,
     textColor: Color,
     onCodeCopied: () -> Unit = {},
+    onCodeCopyFailed: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val blocks = remember(rawText) { parseMarkdownBlocks(rawText) }
-    val clipboardManager = LocalClipboardManager.current
+    val context = LocalContext.current
 
     Column(
         modifier = modifier,
@@ -94,8 +96,15 @@ fun RichMarkdownMessage(
                                 )
                                 IconButton(
                                     onClick = {
-                                        clipboardManager.setText(AnnotatedString(block.code))
-                                        onCodeCopied()
+                                        ClipboardHelper.copyText(
+                                            context = context,
+                                            label = "NexusRelay Code",
+                                            text = block.code,
+                                            isSensitive = false
+                                        ).fold(
+                                            onSuccess = { onCodeCopied() },
+                                            onFailure = { onCodeCopyFailed(it.message ?: "Code zu groß für Zwischenablage.") }
+                                        )
                                     },
                                     modifier = Modifier.minimumInteractiveComponentSize()
                                 ) {
@@ -335,7 +344,7 @@ private fun buildInlineMarkdown(
     }
 }
 
-private fun parseMarkdownBlocks(rawText: String): List<MarkdownBlock> {
+internal fun parseMarkdownBlocks(rawText: String): List<MarkdownBlock> {
     val result = mutableListOf<MarkdownBlock>()
     val thinkRegex = Regex("""<think>(.*?)</think>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
 
@@ -351,26 +360,75 @@ private fun parseMarkdownBlocks(rawText: String): List<MarkdownBlock> {
         cursor = match.range.last + 1
     }
     if (cursor < rawText.length) {
-        result += parseCodeBlocks(rawText.substring(cursor))
+        val remaining = rawText.substring(cursor)
+        val openThinkIdx = remaining.indexOf("<think>", ignoreCase = true)
+        if (openThinkIdx >= 0) {
+            if (openThinkIdx > 0) {
+                result += parseCodeBlocks(remaining.substring(0, openThinkIdx))
+            }
+            val partialThought = remaining.substring(openThinkIdx + "<think>".length).trim()
+            result += MarkdownBlock.Thinking(partialThought.ifEmpty { "Denkt nach…" })
+        } else {
+            result += parseCodeBlocks(remaining)
+        }
     }
     return result
 }
 
 private fun parseCodeBlocks(text: String): List<MarkdownBlock> {
     val result = mutableListOf<MarkdownBlock>()
-    val segments = text.split("```")
-    segments.forEachIndexed { idx, seg ->
-        if (seg.isBlank()) return@forEachIndexed
-        if (idx % 2 == 1) {
-            val firstNewline = seg.indexOf('\n')
-            val lang = if (firstNewline in 1..20) seg.substring(0, firstNewline).trim() else ""
-            val code = if (firstNewline >= 0) seg.substring(firstNewline + 1).trimEnd() else seg.trim()
-            if (code.isNotBlank()) {
-                result += MarkdownBlock.CodeBlock(language = lang, code = code)
-            }
-        } else {
-            result += MarkdownBlock.Prose(seg.trim())
+    val lines = text.lines()
+    val proseBuf = StringBuilder()
+    val codeBuf = StringBuilder()
+    var inCode = false
+    var currentLang = ""
+
+    fun flushProse() {
+        val prose = proseBuf.toString().trim()
+        if (prose.isNotEmpty()) {
+            result += MarkdownBlock.Prose(prose)
         }
+        proseBuf.clear()
+    }
+
+    fun flushCode() {
+        val code = codeBuf.toString().trimEnd()
+        if (code.isNotEmpty() || currentLang.isNotEmpty()) {
+            result += MarkdownBlock.CodeBlock(language = currentLang, code = code)
+        }
+        codeBuf.clear()
+    }
+
+    for (line in lines) {
+        val trimmed = line.trim()
+        if (!inCode && trimmed.startsWith("```")) {
+            val langToken = trimmed.removePrefix("```").trim()
+            if (!langToken.contains("```") && langToken.length <= 24 && !langToken.contains(' ')) {
+                flushProse()
+                inCode = true
+                currentLang = langToken
+                continue
+            }
+        } else if (inCode && trimmed == "```") {
+            flushCode()
+            inCode = false
+            currentLang = ""
+            continue
+        }
+
+        if (inCode) {
+            if (codeBuf.isNotEmpty()) codeBuf.append('\n')
+            codeBuf.append(line)
+        } else {
+            if (proseBuf.isNotEmpty()) proseBuf.append('\n')
+            proseBuf.append(line)
+        }
+    }
+
+    if (inCode) {
+        flushCode()
+    } else {
+        flushProse()
     }
     return result
 }

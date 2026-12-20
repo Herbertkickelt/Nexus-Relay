@@ -9,7 +9,8 @@ class NexusJsBridge(
     private val onReplyObservedCallback: (String) -> Unit,
     private val onConsoleLogCallback: (level: String, message: String) -> Unit,
     private val onElementPickedCallback: (targetRole: String, selector: String, preview: String) -> Unit,
-    private val onDomDetectedCallback: (jsonPayload: String) -> Unit = {}
+    private val onDomDetectedCallback: (jsonPayload: String) -> Unit = {},
+    private val onTurnEventCallback: (jsonPayload: String) -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -49,6 +50,15 @@ class NexusJsBridge(
         val raw = jsonPayload?.trim().orEmpty()
         if (raw.isNotEmpty()) {
             mainHandler.post { onDomDetectedCallback(raw) }
+        }
+    }
+
+    @JavascriptInterface
+    fun onTurnEvent(jsonPayload: String?) {
+        if (!isOriginAllowed()) return
+        val raw = jsonPayload?.trim().orEmpty()
+        if (raw.isNotEmpty()) {
+            mainHandler.post { onTurnEventCallback(raw) }
         }
     }
 }

@@ -242,11 +242,20 @@ class WebControllerViewModel(private val repository: NexusRepository) : ViewMode
         val tabId = _activeTabId.value ?: return
         val current = _tabs.value.firstOrNull { it.id == tabId } ?: return
         val nextIncognito = !current.isIncognito
-        _tabs.value = _tabs.value.map {
-            if (it.id == tabId) it.copy(isIncognito = nextIncognito) else it
-        }
+        val nextTabId = UUID.randomUUID().toString()
+        val baseTitle = current.title.removeSuffix(" (Inkognito)")
+        val nextTitle = if (nextIncognito) "$baseTitle (Inkognito)" else baseTitle
+        val replacedTab = current.copy(
+            id = nextTabId,
+            title = nextTitle,
+            pendingLoadUrl = current.currentUrl,
+            isIncognito = nextIncognito
+        )
+        _tabs.value = _tabs.value.map { if (it.id == tabId) replacedTab else it }
+        _activeTabId.value = nextTabId
+        _closedTabEvents.tryEmit(ClosedTabCleanupEvent(tabId = tabId, wasIncognito = current.isIncognito))
         _bridgeStatus.value = if (nextIncognito) {
-            "Inkognito-Modus für diesen Tab aktiv (Cookies werden beim Schließen gelöscht)."
+            "Inkognito-Modus mit getrenntem Profil aktiv (Cookies werden beim Schließen gelöscht)."
         } else {
             "Standard-Modus für diesen Tab aktiv."
         }
@@ -428,6 +437,7 @@ class WebControllerViewModel(private val repository: NexusRepository) : ViewMode
         val tab = activeTab.value
         val profileName = activeProfile.value?.name ?: tab?.title?.ifBlank { "Web-KI" } ?: "Web-KI"
         val prompt = _lastSentPrompt.value
+        _lastSentPrompt.value = null
         viewModelScope.launch {
             repository.saveWebExchangeToHistory(
                 profileName = profileName,

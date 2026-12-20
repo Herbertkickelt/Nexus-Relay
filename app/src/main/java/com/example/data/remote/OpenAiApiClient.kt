@@ -4,6 +4,8 @@ import com.example.data.local.AiProviderEntity
 import com.example.data.local.ChatMessageEntity
 import com.example.security.UrlValidationResult
 import com.example.security.UrlValidator
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.Types
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -18,8 +20,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import org.json.JSONArray
-import org.json.JSONObject
 
 sealed interface ApiStreamEvent {
     data class Chunk(val delta: String) : ApiStreamEvent
@@ -36,7 +36,7 @@ class OpenAiApiClient {
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
         .addNetworkInterceptor { chain ->
             val request = chain.request()
@@ -63,7 +63,8 @@ class OpenAiApiClient {
         val budgetedHistory = selectHistoryWithinBudget(
             history = history,
             systemPrompt = provider.systemPrompt,
-            tokenBudget = provider.contextTokenBudget
+            tokenBudget = provider.contextTokenBudget,
+            maxOutputTokens = provider.maxTokens
         )
 
         val request = when (provider.apiDialect) {
@@ -122,6 +123,7 @@ class OpenAiApiClient {
 
                     val accumulated = StringBuilder()
                     var reasoningOpened = false
+                    var streamError: String? = null
                     val source = body.source()
                     try {
                         while (!source.exhausted() && !call.isCanceled()) {
@@ -132,6 +134,10 @@ class OpenAiApiClient {
                             when {
                                 provider.apiDialect == AiProviderEntity.DIALECT_OLLAMA && trimmed.startsWith("{") -> {
                                     val chunk = extractOllamaNdjsonDelta(trimmed)
+                                    if (!chunk.errorMessage.isNullOrBlank()) {
+                                        streamError = chunk.errorMessage
+                                        break
+                                    }
                                     if (chunk.thinkingDelta.isNotEmpty()) {
                                         if (!reasoningOpened) {
                                             reasoningOpened = true
@@ -162,6 +168,10 @@ class OpenAiApiClient {
                                     } else {
                                         extractOpenAiSseDelta(data)
                                     }
+                                    if (!chunk.errorMessage.isNullOrBlank()) {
+                                        streamError = chunk.errorMessage
+                                        break
+                                    }
                                     if (chunk.thinkingDelta.isNotEmpty()) {
                                         if (!reasoningOpened) {
                                             reasoningOpened = true
@@ -185,6 +195,11 @@ class OpenAiApiClient {
                                     if (chunk.done) break
                                 }
                                 trimmed.startsWith("{") && accumulated.isEmpty() -> {
+                                    val errInBody = extractJsonErrorMessage(trimmed)
+                                    if (!errInBody.isNullOrBlank()) {
+                                        streamError = errInBody
+                                        break
+                                    }
                                     val fallback = when (provider.apiDialect) {
                                         AiProviderEntity.DIALECT_ANTHROPIC -> extractAnthropicNonStreaming(trimmed)
                                         else -> extractOpenAiNonStreaming(trimmed)
@@ -199,17 +214,35 @@ class OpenAiApiClient {
                             accumulated.append("\n</think>")
                         }
                         if (!call.isCanceled()) {
-                            if (accumulated.isEmpty()) {
-                                trySend(ApiStreamEvent.Failed("Der Endpunkt hat eine leere Antwort zurückgegeben."))
-                            } else {
-                                trySend(ApiStreamEvent.Completed(accumulated.toString()))
+                            when {
+                                !streamError.isNullOrBlank() && accumulated.isEmpty() -> {
+                                    trySend(ApiStreamEvent.Failed(streamError))
+                                }
+                                !streamError.isNullOrBlank() -> {
+                                    trySend(
+                                        ApiStreamEvent.Completed(
+                                            accumulated.toString() + "\n\n⚠️ [Stream-Fehler: $streamError]"
+                                        )
+                                    )
+                                }
+                                accumulated.isEmpty() -> {
+                                    trySend(ApiStreamEvent.Failed("Der Endpunkt hat eine leere Antwort zurückgegeben."))
+                                }
+                                else -> {
+                                    trySend(ApiStreamEvent.Completed(accumulated.toString()))
+                                }
                             }
                         }
                     } catch (e: Exception) {
                         if (!call.isCanceled()) {
                             if (accumulated.isNotEmpty()) {
                                 if (reasoningOpened) accumulated.append("\n</think>")
-                                trySend(ApiStreamEvent.Completed(accumulated.toString()))
+                                val reason = e.localizedMessage ?: "Verbindungsabbruch"
+                                trySend(
+                                    ApiStreamEvent.Completed(
+                                        accumulated.toString() + "\n\n⚠️ [Stream unterbrochen: $reason]"
+                                    )
+                                )
                             } else {
                                 trySend(
                                     ApiStreamEvent.Failed(
@@ -273,24 +306,7 @@ class OpenAiApiClient {
                     if (!res.isSuccessful) {
                         return@use ModelsFetchResult.Error(extractApiError(raw, res.code))
                     }
-                    val root = JSONObject(raw)
-                    val ids = if (provider.apiDialect == AiProviderEntity.DIALECT_OLLAMA && root.has("models")) {
-                        val arr = root.optJSONArray("models") ?: JSONArray()
-                        buildList {
-                            for (i in 0 until arr.length()) {
-                                val name = arr.optJSONObject(i)?.optString("name").orEmpty()
-                                if (name.isNotBlank()) add(name)
-                            }
-                        }.sorted()
-                    } else {
-                        val dataArray = root.optJSONArray("data") ?: JSONArray()
-                        buildList {
-                            for (i in 0 until dataArray.length()) {
-                                val id = dataArray.optJSONObject(i)?.optString("id").orEmpty()
-                                if (id.isNotBlank()) add(id)
-                            }
-                        }.sorted()
-                    }
+                    val ids = parseModelsResponse(provider.apiDialect, raw)
                     if (ids.isEmpty()) {
                         ModelsFetchResult.Error("Verbindung erfolgreich, aber keine Modell-Liste erhalten.")
                     } else {
@@ -301,6 +317,43 @@ class OpenAiApiClient {
                 ModelsFetchResult.Error(e.localizedMessage ?: "Verbindung fehlgeschlagen.")
             }
         }
+
+    internal fun parseModelsResponse(dialect: String, rawJson: String): List<String> {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        return runCatching {
+            val parsed = anyJsonAdapter.fromJson(trimmed)
+            val ids = when (parsed) {
+                is List<*> -> parsed.mapNotNull { item ->
+                    when (item) {
+                        is Map<*, *> -> (item["name"] as? String)?.takeIf { it.isNotBlank() }
+                            ?: (item["id"] as? String)?.takeIf { it.isNotBlank() }
+                        is String -> item.takeIf { it.isNotBlank() }
+                        else -> null
+                    }
+                }
+                is Map<*, *> -> {
+                    val ollamaModels = parsed["models"] as? List<*>
+                    val dataModels = parsed["data"] as? List<*>
+                    if (dialect == AiProviderEntity.DIALECT_OLLAMA && ollamaModels != null) {
+                        ollamaModels.mapNotNull { item ->
+                            (item as? Map<*, *>)?.get("name")?.let { it as? String }?.takeIf { it.isNotBlank() }
+                                ?: (item as? Map<*, *>)?.get("id")?.let { it as? String }?.takeIf { it.isNotBlank() }
+                        }
+                    } else {
+                        (dataModels ?: ollamaModels).orEmpty().mapNotNull { item ->
+                            val map = item as? Map<*, *>
+                            (map?.get("id") as? String)?.takeIf { it.isNotBlank() }
+                                ?: (map?.get("name") as? String)?.takeIf { it.isNotBlank() }
+                                ?: (item as? String)?.takeIf { it.isNotBlank() }
+                        }
+                    }
+                }
+                else -> emptyList()
+            }
+            ids.distinct().sorted()
+        }.getOrDefault(emptyList())
+    }
 
     private fun buildOpenAiRequest(
         normalizedBase: String,
@@ -314,36 +367,30 @@ class OpenAiApiClient {
             "$normalizedBase/chat/completions"
         }
 
-        val messagesJson = JSONArray()
-        if (provider.systemPrompt.isNotBlank()) {
-            messagesJson.put(
-                JSONObject()
-                    .put("role", "system")
-                    .put("content", provider.systemPrompt.trim())
-            )
-        }
-        history.forEach { msg ->
-            messagesJson.put(
-                JSONObject()
-                    .put("role", msg.role)
-                    .put("content", msg.content)
-            )
+        val messages = buildList<Map<String, Any>> {
+            if (provider.systemPrompt.isNotBlank()) {
+                add(mapOf("role" to "system", "content" to provider.systemPrompt.trim()))
+            }
+            history.forEach { msg ->
+                add(mapOf("role" to msg.role, "content" to msg.content))
+            }
         }
 
-        val bodyJson = JSONObject()
-            .put("model", provider.modelId.trim())
-            .put("messages", messagesJson)
-            .put("temperature", provider.temperature.toDouble())
-            .put("top_p", provider.topP.toDouble())
-            .put("max_tokens", provider.maxTokens)
-            .put("stream", true)
+        val payload = mapOf(
+            "model" to provider.modelId.trim(),
+            "messages" to messages,
+            "temperature" to provider.temperature.toDouble(),
+            "top_p" to provider.topP.toDouble(),
+            "max_tokens" to provider.maxTokens,
+            "stream" to true
+        )
 
         val builder = Request.Builder()
             .url(endpoint)
             .addHeader("Accept", "text/event-stream, application/json")
             .addHeader("Content-Type", "application/json")
             .addHeader("X-Title", "NexusRelay")
-            .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .post(jsonMapAdapter.toJson(payload).toRequestBody(JSON_MEDIA_TYPE))
 
         if (apiKey.isNotBlank()) {
             builder.addHeader("Authorization", "Bearer ${apiKey.trim()}")
@@ -360,38 +407,31 @@ class OpenAiApiClient {
         val root = normalizeOllamaRoot(normalizedBase)
         val endpoint = "$root/api/chat"
 
-        val messagesJson = JSONArray()
-        if (provider.systemPrompt.isNotBlank()) {
-            messagesJson.put(
-                JSONObject()
-                    .put("role", "system")
-                    .put("content", provider.systemPrompt.trim())
-            )
-        }
-        history.forEach { msg ->
-            messagesJson.put(
-                JSONObject()
-                    .put("role", msg.role)
-                    .put("content", msg.content)
-            )
+        val messages = buildList<Map<String, Any>> {
+            if (provider.systemPrompt.isNotBlank()) {
+                add(mapOf("role" to "system", "content" to provider.systemPrompt.trim()))
+            }
+            history.forEach { msg ->
+                add(mapOf("role" to msg.role, "content" to msg.content))
+            }
         }
 
-        val optionsJson = JSONObject()
-            .put("temperature", provider.temperature.toDouble())
-            .put("top_p", provider.topP.toDouble())
-            .put("num_predict", provider.maxTokens)
-
-        val bodyJson = JSONObject()
-            .put("model", provider.modelId.trim())
-            .put("messages", messagesJson)
-            .put("options", optionsJson)
-            .put("stream", true)
+        val payload = mapOf(
+            "model" to provider.modelId.trim(),
+            "messages" to messages,
+            "options" to mapOf(
+                "temperature" to provider.temperature.toDouble(),
+                "top_p" to provider.topP.toDouble(),
+                "num_predict" to provider.maxTokens
+            ),
+            "stream" to true
+        )
 
         val builder = Request.Builder()
             .url(endpoint)
             .addHeader("Accept", "application/x-ndjson, application/json")
             .addHeader("Content-Type", "application/json")
-            .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .post(jsonMapAdapter.toJson(payload).toRequestBody(JSON_MEDIA_TYPE))
 
         if (apiKey.isNotBlank()) {
             builder.addHeader("Authorization", "Bearer ${apiKey.trim()}")
@@ -408,26 +448,20 @@ class OpenAiApiClient {
         val root = normalizeAnthropicRoot(normalizedBase)
         val endpoint = "$root/v1/messages"
 
-        val messagesJson = JSONArray()
-        history.forEach { msg ->
-            val role = if (msg.role == ChatMessageEntity.ROLE_ASSISTANT) "assistant" else "user"
-            messagesJson.put(
-                JSONObject()
-                    .put("role", role)
-                    .put("content", msg.content)
-            )
+        val messages = normalizeAnthropicMessages(history).map { (role, content) ->
+            mapOf("role" to role, "content" to content)
         }
 
-        val bodyJson = JSONObject()
-            .put("model", provider.modelId.trim())
-            .put("messages", messagesJson)
-            .put("max_tokens", provider.maxTokens)
-            .put("temperature", provider.temperature.toDouble().coerceIn(0.0, 1.0))
-            .put("top_p", provider.topP.toDouble().coerceIn(0.0, 1.0))
-            .put("stream", true)
-
-        if (provider.systemPrompt.isNotBlank()) {
-            bodyJson.put("system", provider.systemPrompt.trim())
+        val payload = buildMap<String, Any> {
+            put("model", provider.modelId.trim())
+            put("messages", messages)
+            put("max_tokens", provider.maxTokens)
+            put("temperature", provider.temperature.toDouble().coerceIn(0.0, 1.0))
+            put("top_p", provider.topP.toDouble().coerceIn(0.0, 1.0))
+            put("stream", true)
+            if (provider.systemPrompt.isNotBlank()) {
+                put("system", provider.systemPrompt.trim())
+            }
         }
 
         val builder = Request.Builder()
@@ -435,7 +469,7 @@ class OpenAiApiClient {
             .addHeader("Accept", "text/event-stream, application/json")
             .addHeader("Content-Type", "application/json")
             .addHeader("anthropic-version", ANTHROPIC_VERSION)
-            .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .post(jsonMapAdapter.toJson(payload).toRequestBody(JSON_MEDIA_TYPE))
 
         if (apiKey.isNotBlank()) {
             builder.addHeader("x-api-key", apiKey.trim())
@@ -443,102 +477,127 @@ class OpenAiApiClient {
         return builder.build()
     }
 
-    private data class ParsedDelta(
+    internal data class ParsedDelta(
         val contentDelta: String = "",
         val thinkingDelta: String = "",
-        val done: Boolean = false
+        val done: Boolean = false,
+        val errorMessage: String? = null
     )
 
-    private fun extractOpenAiSseDelta(jsonPayload: String): ParsedDelta {
-        return runCatching {
-            val obj = JSONObject(jsonPayload)
-            val choices = obj.optJSONArray("choices") ?: return ParsedDelta()
-            if (choices.length() == 0) return ParsedDelta()
-            val first = choices.optJSONObject(0) ?: return ParsedDelta()
-            val delta = first.optJSONObject("delta")
-            if (delta != null) {
-                val content = delta.optString("content", "")
-                val reasoning = delta.optString("reasoning_content", "")
-                    .ifEmpty { delta.optString("reasoning", "") }
-                return ParsedDelta(contentDelta = content, thinkingDelta = reasoning)
+    private fun parseJsonObjectMap(jsonPayload: String): Map<*, *>? {
+        return runCatching { jsonMapAdapter.fromJson(jsonPayload) }.getOrNull()
+    }
+
+    private fun extractJsonErrorMessage(jsonPayload: String): String? {
+        val obj = parseJsonObjectMap(jsonPayload) ?: return null
+        return extractErrorFromMap(obj)
+    }
+
+    private fun extractErrorFromMap(obj: Map<*, *>): String? {
+        return when (val err = obj["error"]) {
+            is Map<*, *> -> (err["message"] as? String)?.takeIf { it.isNotBlank() }
+                ?: (err["type"] as? String)?.takeIf { it.isNotBlank() }
+            is String -> err.takeIf { it.isNotBlank() }
+            else -> null
+        }
+    }
+
+    internal fun extractOpenAiSseDelta(jsonPayload: String): ParsedDelta {
+        val obj = parseJsonObjectMap(jsonPayload) ?: return ParsedDelta()
+        val err = extractErrorFromMap(obj)
+        if (!err.isNullOrBlank()) {
+            return ParsedDelta(done = true, errorMessage = err)
+        }
+        val choices = obj["choices"] as? List<*> ?: return ParsedDelta()
+        val first = choices.firstOrNull() as? Map<*, *> ?: return ParsedDelta()
+        val delta = first["delta"] as? Map<*, *>
+        if (delta != null) {
+            val content = (delta["content"] as? String).orEmpty()
+            val reasoning = (delta["reasoning_content"] as? String).orEmpty()
+                .ifEmpty { (delta["reasoning"] as? String).orEmpty() }
+            return ParsedDelta(contentDelta = content, thinkingDelta = reasoning)
+        }
+        val message = first["message"] as? Map<*, *>
+        val msgContent = (message?.get("content") as? String).orEmpty()
+        return ParsedDelta(contentDelta = msgContent)
+    }
+
+    internal fun extractOllamaNdjsonDelta(jsonPayload: String): ParsedDelta {
+        val obj = parseJsonObjectMap(jsonPayload) ?: return ParsedDelta()
+        val err = extractErrorFromMap(obj)
+        if (!err.isNullOrBlank()) {
+            return ParsedDelta(done = true, errorMessage = err)
+        }
+        val done = obj["done"] as? Boolean ?: false
+        val msg = obj["message"] as? Map<*, *>
+        val content = (msg?.get("content") as? String).orEmpty()
+            .ifEmpty { (obj["response"] as? String).orEmpty() }
+        val thinking = (msg?.get("thinking") as? String).orEmpty()
+        return ParsedDelta(contentDelta = content, thinkingDelta = thinking, done = done)
+    }
+
+    internal fun extractAnthropicSseDelta(jsonPayload: String): ParsedDelta {
+        val obj = parseJsonObjectMap(jsonPayload) ?: return ParsedDelta()
+        val topErr = extractErrorFromMap(obj)
+        if (!topErr.isNullOrBlank()) {
+            return ParsedDelta(done = true, errorMessage = topErr)
+        }
+        return when (obj["type"] as? String) {
+            "error" -> {
+                val msg = extractErrorFromMap(obj)
+                    ?: (obj["message"] as? String)?.takeIf { it.isNotBlank() }
+                    ?: "Anthropic Stream-Fehler"
+                ParsedDelta(done = true, errorMessage = msg)
             }
-            val message = first.optJSONObject("message")
-            val msgContent = message?.optString("content", "").orEmpty()
-            ParsedDelta(contentDelta = msgContent)
-        }.getOrDefault(ParsedDelta())
-    }
-
-    private fun extractOllamaNdjsonDelta(jsonPayload: String): ParsedDelta {
-        return runCatching {
-            val obj = JSONObject(jsonPayload)
-            val done = obj.optBoolean("done", false)
-            val msg = obj.optJSONObject("message")
-            val content = msg?.optString("content", "").orEmpty()
-                .ifEmpty { obj.optString("response", "") }
-            val thinking = msg?.optString("thinking", "").orEmpty()
-            ParsedDelta(contentDelta = content, thinkingDelta = thinking, done = done)
-        }.getOrDefault(ParsedDelta())
-    }
-
-    private fun extractAnthropicSseDelta(jsonPayload: String): ParsedDelta {
-        return runCatching {
-            val obj = JSONObject(jsonPayload)
-            when (obj.optString("type")) {
-                "content_block_delta" -> {
-                    val delta = obj.optJSONObject("delta") ?: return ParsedDelta()
-                    when (delta.optString("type")) {
-                        "thinking_delta" -> ParsedDelta(thinkingDelta = delta.optString("thinking", ""))
-                        else -> ParsedDelta(contentDelta = delta.optString("text", ""))
-                    }
+            "content_block_delta" -> {
+                val delta = obj["delta"] as? Map<*, *> ?: return ParsedDelta()
+                when (delta["type"] as? String) {
+                    "thinking_delta" -> ParsedDelta(thinkingDelta = (delta["thinking"] as? String).orEmpty())
+                    else -> ParsedDelta(contentDelta = (delta["text"] as? String).orEmpty())
                 }
-                "message_stop" -> ParsedDelta(done = true)
-                else -> ParsedDelta()
             }
-        }.getOrDefault(ParsedDelta())
+            "message_stop" -> ParsedDelta(done = true)
+            else -> ParsedDelta()
+        }
     }
 
     private fun extractOpenAiNonStreaming(jsonPayload: String): String? {
-        return runCatching {
-            val obj = JSONObject(jsonPayload)
-            val choices = obj.optJSONArray("choices") ?: return null
-            if (choices.length() == 0) return null
-            val first = choices.optJSONObject(0) ?: return null
-            val message = first.optJSONObject("message")
-            message?.optString("content", "")?.takeIf { it.isNotEmpty() }
-                ?: first.optString("text", "").takeIf { it.isNotEmpty() }
-        }.getOrNull()
+        val obj = parseJsonObjectMap(jsonPayload) ?: return null
+        val choices = obj["choices"] as? List<*> ?: return null
+        val first = choices.firstOrNull() as? Map<*, *> ?: return null
+        val message = first["message"] as? Map<*, *>
+        return (message?.get("content") as? String)?.takeIf { it.isNotEmpty() }
+            ?: (first["text"] as? String)?.takeIf { it.isNotEmpty() }
     }
 
     private fun extractAnthropicNonStreaming(jsonPayload: String): String? {
-        return runCatching {
-            val obj = JSONObject(jsonPayload)
-            val contentArr = obj.optJSONArray("content") ?: return null
-            buildString {
-                for (i in 0 until contentArr.length()) {
-                    val block = contentArr.optJSONObject(i) ?: continue
-                    val type = block.optString("type")
-                    if (type == "thinking") {
-                        val think = block.optString("thinking")
+        val obj = parseJsonObjectMap(jsonPayload) ?: return null
+        val contentArr = obj["content"] as? List<*> ?: return null
+        return buildString {
+            for (item in contentArr) {
+                val block = item as? Map<*, *> ?: continue
+                when (block["type"] as? String) {
+                    "thinking" -> {
+                        val think = (block["thinking"] as? String).orEmpty()
                         if (think.isNotBlank()) {
                             append("<think>\n").append(think).append("\n</think>\n\n")
                         }
-                    } else if (type == "text") {
-                        append(block.optString("text"))
+                    }
+                    "text" -> {
+                        append((block["text"] as? String).orEmpty())
                     }
                 }
-            }.takeIf { it.isNotBlank() }
-        }.getOrNull()
+            }
+        }.takeIf { it.isNotBlank() }
     }
 
     private fun extractApiError(rawBody: String, statusCode: Int): String {
-        val parsedMsg = runCatching {
-            val obj = JSONObject(rawBody)
-            when (val err = obj.opt("error")) {
-                is JSONObject -> err.optString("message").takeIf { it.isNotBlank() }
-                is String -> err.takeIf { it.isNotBlank() }
-                else -> obj.optString("message").takeIf { it.isNotBlank() }
-            }
-        }.getOrNull()
+        val obj = parseJsonObjectMap(rawBody)
+        val parsedMsg = if (obj != null) {
+            extractErrorFromMap(obj) ?: (obj["message"] as? String)?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
         return if (!parsedMsg.isNullOrBlank()) {
             "HTTP $statusCode: $parsedMsg"
         } else {
@@ -549,6 +608,10 @@ class OpenAiApiClient {
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val ANTHROPIC_VERSION = "2023-06-01"
+        private val moshi: Moshi = Moshi.Builder().build()
+        private val anyJsonAdapter = moshi.adapter(Any::class.java)
+        private val mapType = Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
+        private val jsonMapAdapter = moshi.adapter<Map<String, Any?>>(mapType)
 
         fun estimateTokens(text: String): Int {
             if (text.isBlank()) return 0
@@ -558,14 +621,16 @@ class OpenAiApiClient {
         fun selectHistoryWithinBudget(
             history: List<ChatMessageEntity>,
             systemPrompt: String,
-            tokenBudget: Int
+            tokenBudget: Int,
+            maxOutputTokens: Int = 0
         ): List<ChatMessageEntity> {
             val valid = history.filter { !it.isError && it.content.isNotBlank() }
             if (valid.isEmpty()) return emptyList()
 
             val budget = tokenBudget.coerceAtLeast(512)
+            val outputReserve = maxOutputTokens.coerceAtLeast(0).coerceAtMost(budget / 3)
             val systemCost = if (systemPrompt.isNotBlank()) estimateTokens(systemPrompt) + 8 else 0
-            var remaining = (budget - systemCost).coerceAtLeast(256)
+            var remaining = (budget - outputReserve - systemCost).coerceAtLeast(256)
 
             val chosen = ArrayList<ChatMessageEntity>(valid.size)
             for (i in valid.indices.reversed()) {
@@ -579,6 +644,24 @@ class OpenAiApiClient {
                 }
             }
             return chosen.asReversed()
+        }
+
+        internal fun normalizeAnthropicMessages(history: List<ChatMessageEntity>): List<Pair<String, String>> {
+            val merged = mutableListOf<Pair<String, String>>()
+            for (msg in history) {
+                if (msg.content.isBlank()) continue
+                val role = if (msg.role == ChatMessageEntity.ROLE_ASSISTANT) "assistant" else "user"
+                val last = merged.lastOrNull()
+                if (last != null && last.first == role) {
+                    merged[merged.lastIndex] = role to (last.second + "\n\n" + msg.content.trim())
+                } else {
+                    merged.add(role to msg.content.trim())
+                }
+            }
+            if (merged.isNotEmpty() && merged.first().first != "user") {
+                merged.add(0, "user" to "(Kontext fortgesetzt)")
+            }
+            return merged
         }
 
         internal fun normalizeOllamaRoot(baseUrl: String): String {
