@@ -2,6 +2,7 @@ package com.example.export
 
 import android.content.Context
 import android.util.Base64
+import com.example.BuildConfig
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
@@ -41,6 +42,7 @@ object TermuxScriptExporter {
     const val ASSET_MEDIA_BUNDLE = "termux_media_bundle.tar.gz"
     const val FILE_COMPILE_SCRIPT = "compile_android_termux.sh"
     const val FILE_ALL_IN_ONE_SCRIPT = "nexusrelay_all_in_one.sh"
+    const val FILE_GITHUB_BOOTSTRAP_SCRIPT = "termux_bootstrap_github_build.sh"
     const val FILE_GITHUB_WORKFLOW = ".github/workflows/android-build.yml"
     const val FILE_GITHUB_WORKFLOW_NAME = "android-build.yml"
     const val GITHUB_SECRETS_CHECKLIST =
@@ -144,6 +146,50 @@ object TermuxScriptExporter {
             ?: error("$FILE_GITHUB_WORKFLOW wurde im Projekt-Bundle nicht gefunden.")
         return String(bytes, StandardCharsets.UTF_8)
     }
+
+    suspend fun buildGitHubBootstrapScript(context: Context): String {
+        val bytes = extractEntryBytesByPath(context, FILE_GITHUB_BOOTSTRAP_SCRIPT, fromMediaBundle = false)
+            ?: error("$FILE_GITHUB_BOOTSTRAP_SCRIPT wurde im Projekt-Bundle nicht gefunden.")
+        val raw = String(bytes, StandardCharsets.UTF_8)
+        return applyGitHubConfigToBootstrapScript(
+            rawScript = raw,
+            repo = configuredGitHubRepo().orEmpty(),
+            token = configuredGitHubToken().orEmpty()
+        )
+    }
+
+    fun configuredGitHubRepo(): String? = sanitizeSecretValue(BuildConfig.GITHUB_REPO)
+
+    fun hasConfiguredGitHubToken(): Boolean = !configuredGitHubToken().isNullOrBlank()
+
+    internal fun configuredGitHubToken(): String? = sanitizeSecretValue(BuildConfig.GITHUB_TOKEN)
+
+    internal fun sanitizeSecretValue(raw: String?): String? {
+        val cleaned = raw.orEmpty()
+            .replace("\r", "")
+            .replace("\n", "")
+            .trim()
+        if (cleaned.isEmpty()) return null
+        if (cleaned.startsWith("MY_", ignoreCase = true) || cleaned.startsWith("YOUR_", ignoreCase = true)) {
+            return null
+        }
+        return cleaned
+    }
+
+    internal fun applyGitHubConfigToBootstrapScript(
+        rawScript: String,
+        repo: String,
+        token: String
+    ): String {
+        val safeRepo = sanitizeSecretValue(repo).orEmpty()
+        val safeToken = sanitizeSecretValue(token).orEmpty()
+        return rawScript
+            .replace("DEFAULT_GITHUB_REPO=''", "DEFAULT_GITHUB_REPO=${toSingleQuotedBash(safeRepo)}")
+            .replace("DEFAULT_GITHUB_TOKEN=''", "DEFAULT_GITHUB_TOKEN=${toSingleQuotedBash(safeToken)}")
+    }
+
+    private fun toSingleQuotedBash(value: String): String =
+        "'" + value.replace("'", "'\"'\"'") + "'"
 
     fun formatByteSize(bytes: Long): String {
         if (bytes < 1024L) return "$bytes B"
@@ -450,7 +496,7 @@ object TermuxScriptExporter {
         appendLine("  if [ -f \"settings.gradle.kts\" ] || [ -f \"app/build.gradle.kts\" ]; then")
         appendLine("    BACKUP_DIR=\".nexusrelay_backup_\$(date +%Y%m%d_%H%M%S)\"")
         appendLine("    mkdir -p \"\$BACKUP_DIR\"")
-        appendLine("    for item in settings.gradle.kts build.gradle.kts gradle.properties compile_android_termux.sh app gradle .github metadata.json; do")
+        appendLine("    for item in settings.gradle.kts build.gradle.kts gradle.properties compile_android_termux.sh termux_bootstrap_github_build.sh app gradle .github metadata.json; do")
         appendLine("      [ -e \"\$item\" ] && cp -r \"\$item\" \"\$BACKUP_DIR/\"")
         appendLine("    done")
         appendLine("    echo \"Backup erstellt unter: \$BACKUP_DIR\"")
@@ -538,7 +584,7 @@ object TermuxScriptExporter {
         appendLine("if [ -f \"settings.gradle.kts\" ] || [ -f \"app/build.gradle.kts\" ]; then")
         appendLine("  BACKUP_DIR=\".nexusrelay_backup_\$(date +%Y%m%d_%H%M%S)\"")
         appendLine("  mkdir -p \"\$BACKUP_DIR\"")
-        appendLine("  for item in settings.gradle.kts build.gradle.kts gradle.properties compile_android_termux.sh app gradle .github metadata.json; do")
+        appendLine("  for item in settings.gradle.kts build.gradle.kts gradle.properties compile_android_termux.sh termux_bootstrap_github_build.sh app gradle .github metadata.json; do")
         appendLine("    [ -e \"\$item\" ] && cp -r \"\$item\" \"\$BACKUP_DIR/\"")
         appendLine("  done")
         appendLine("  echo \"Bestehende Projektdateien gesichert unter: \$BACKUP_DIR\"")

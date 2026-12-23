@@ -1,16 +1,27 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
-trap 'echo "[ERROR] Aborted on line $LINENO." >&2' ERR
 
 # ==============================================================================
 # NexusRelay – Termux Hardware Scanner, Auto-Installer, GitHub Clone & APK Build
 # ==============================================================================
+
+DEFAULT_GITHUB_REPO=''
+DEFAULT_GITHUB_TOKEN=''
 
 REPO_INPUT=""
 BRANCH="main"
 TARGET_DIR="$HOME/Nexus-Relay"
 NO_APK_COPY=0
 SKIP_BUILD=0
+ASKPASS_SCRIPT=""
+
+cleanup_askpass() {
+  if [ -n "${ASKPASS_SCRIPT:-}" ] && [ -f "$ASKPASS_SCRIPT" ]; then
+    rm -f "$ASKPASS_SCRIPT" || true
+  fi
+}
+trap cleanup_askpass EXIT
+trap 'echo "[ERROR] Aborted on line $LINENO." >&2' ERR
 
 print_help() {
   cat <<'HELP_EOF'
@@ -332,6 +343,39 @@ echo "============================================================"
 echo " 4/5 Download / Update GitHub Repository"
 echo "============================================================"
 
+read_dotenv_var() {
+  local key="$1"
+  local file
+  for file in "$PWD/.env" "$TARGET_DIR/.env"; do
+    if [ -r "$file" ]; then
+      local val
+      val="$(grep -E "^${key}=" "$file" | tail -n 1 | cut -d'=' -f2- | tr -d '\r' || true)"
+      val="${val#\"}"
+      val="${val%\"}"
+      val="${val#\'}"
+      val="${val%\'}"
+      if [ -n "$val" ]; then
+        case "$val" in
+          MY_*|YOUR_*) ;;
+          *) printf '%s' "$val"; return 0 ;;
+        esac
+      fi
+    fi
+  done
+  return 1
+}
+
+EFFECTIVE_TOKEN="${GITHUB_TOKEN:-$(read_dotenv_var GITHUB_TOKEN || true)}"
+if [ -z "$EFFECTIVE_TOKEN" ] && [ -n "$DEFAULT_GITHUB_TOKEN" ]; then
+  EFFECTIVE_TOKEN="$DEFAULT_GITHUB_TOKEN"
+fi
+
+if [ -z "$REPO_INPUT" ]; then
+  REPO_INPUT="${GITHUB_REPO:-$(read_dotenv_var GITHUB_REPO || true)}"
+fi
+if [ -z "$REPO_INPUT" ] && [ -n "$DEFAULT_GITHUB_REPO" ]; then
+  REPO_INPUT="$DEFAULT_GITHUB_REPO"
+fi
 if [ -z "$REPO_INPUT" ] && [ -d "$TARGET_DIR/.git" ]; then
   REPO_INPUT="$(git -C "$TARGET_DIR" remote get-url origin 2>/dev/null || true)"
 fi
@@ -343,7 +387,7 @@ if [ -z "$REPO_INPUT" ]; then
 fi
 
 if [ -z "$REPO_INPUT" ]; then
-  echo "[ERROR] No GitHub repository provided. Re-run with: --repo <owner/Nexus-Relay>" >&2
+  echo "[ERROR] No GitHub repository provided. Configure GITHUB_REPO in AI Studio Secrets or pass --repo <owner/Nexus-Relay>." >&2
   exit 1
 fi
 
@@ -369,6 +413,22 @@ esac
 echo "Repository : $REPO_URL (branch: $BRANCH)"
 echo "Target Dir : $TARGET_DIR"
 
+if [ -n "$EFFECTIVE_TOKEN" ]; then
+  ASKPASS_SCRIPT="$(mktemp -t gh_askpass_XXXXXX.sh)"
+  cat <<'ASKPASS_EOF' > "$ASKPASS_SCRIPT"
+#!/data/data/com.termux/files/usr/bin/sh
+case "$1" in
+  *Username*|*username*) printf '%s\n' "x-access-token" ;;
+  *) printf '%s\n' "${NEXUS_GH_TOKEN_ENV:-}" ;;
+esac
+ASKPASS_EOF
+  chmod 700 "$ASKPASS_SCRIPT"
+  export GIT_ASKPASS="$ASKPASS_SCRIPT"
+  export GIT_TERMINAL_PROMPT=0
+  export NEXUS_GH_TOKEN_ENV="$EFFECTIVE_TOKEN"
+  echo "[INFO] Using configured GitHub token via temporary GIT_ASKPASS."
+fi
+
 if [ -d "$TARGET_DIR/.git" ]; then
   echo "[INFO] Updating existing clone..."
   git -C "$TARGET_DIR" fetch --all --prune
@@ -376,10 +436,20 @@ if [ -d "$TARGET_DIR/.git" ]; then
   git -C "$TARGET_DIR" pull --ff-only origin "$BRANCH"
 else
   if ! git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$TARGET_DIR"; then
-    echo "[WARN] git clone failed. Attempting public ZIP archive fallback..."
+    echo "[WARN] git clone failed. Attempting archive fallback..."
     TMP_REPO_ZIP="$(mktemp -t repo_XXXXXX.zip)"
     ZIP_URL="https://github.com/${REPO_SLUG}/archive/refs/heads/${BRANCH}.zip"
-    if download_file "$ZIP_URL" "$TMP_REPO_ZIP"; then
+    ZIP_OK=0
+    if [ -n "$EFFECTIVE_TOKEN" ] && command -v curl >/dev/null 2>&1; then
+      API_ZIP_URL="https://api.github.com/repos/${REPO_SLUG}/zipball/${BRANCH}"
+      if curl -fsSL --retry 3 -H "Authorization: Bearer $EFFECTIVE_TOKEN" -H "Accept: application/vnd.github+json" -o "$TMP_REPO_ZIP" "$API_ZIP_URL"; then
+        ZIP_OK=1
+      fi
+    elif download_file "$ZIP_URL" "$TMP_REPO_ZIP"; then
+      ZIP_OK=1
+    fi
+
+    if [ "$ZIP_OK" -eq 1 ]; then
       TMP_REPO_DIR="$(mktemp -d)"
       unzip -q "$TMP_REPO_ZIP" -d "$TMP_REPO_DIR"
       FIRST_DIR="$(find "$TMP_REPO_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
@@ -388,11 +458,14 @@ else
       rm -rf "$TMP_REPO_ZIP" "$TMP_REPO_DIR"
       echo "[OK] Extracted repository from ZIP archive."
     else
-      echo "[ERROR] Could not download repo. If private, run: git clone https://<TOKEN>@github.com/${REPO_SLUG}.git \"$TARGET_DIR\"" >&2
+      echo "[ERROR] Could not download repo. Check repository name or GITHUB_TOKEN." >&2
       exit 1
     fi
   fi
 fi
+
+cleanup_askpass
+unset NEXUS_GH_TOKEN_ENV GIT_ASKPASS || true
 
 cd "$TARGET_DIR"
 if [ ! -f "settings.gradle.kts" ] || [ ! -f "app/build.gradle.kts" ]; then

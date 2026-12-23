@@ -207,6 +207,7 @@ val generateTermuxBundles = tasks.register<GenerateTermuxBundlesTask>("generateT
       ".gitignore",
       "metadata.json",
       "compile_android_termux.sh",
+      "termux_bootstrap_github_build.sh",
       ".github/workflows/android-build.yml",
       "gradle/libs.versions.toml",
       "gradle/wrapper/gradle-wrapper.properties",

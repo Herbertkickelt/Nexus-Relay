@@ -173,6 +173,33 @@ fun TermuxExportCard(
         }
     }
 
+    val saveGitHubBootstrapLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/x-shellscript")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                isExporting = true
+                val result = runCatching {
+                    val script = TermuxScriptExporter.buildGitHubBootstrapScript(context)
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { stream ->
+                            stream.write(script.toByteArray(StandardCharsets.UTF_8))
+                        } ?: error("Ziel-Datei konnte nicht geöffnet werden.")
+                    }
+                }
+                isExporting = false
+                result.onSuccess {
+                    snackbarHostState.showSnackbar("termux_bootstrap_github_build.sh gespeichert.")
+                }.onFailure { err ->
+                    snackbarHostState.showSnackbar("Fehler beim Speichern: ${err.localizedMessage ?: "Unbekannt"}")
+                }
+            }
+        }
+    }
+
+    val configuredRepo = remember { TermuxScriptExporter.configuredGitHubRepo() }
+    val hasConfiguredToken = remember { TermuxScriptExporter.hasConfiguredGitHubToken() }
+
     Card(
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(
@@ -430,6 +457,36 @@ fun TermuxExportCard(
                     Text("Secrets-Liste")
                 }
             }
+
+            OutlinedButton(
+                onClick = { saveGitHubBootstrapLauncher.launch(TermuxScriptExporter.FILE_GITHUB_BOOTSTRAP_SCRIPT) },
+                enabled = !isExporting && exportInfo.files.isNotEmpty(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("download_github_bootstrap_button")
+            ) {
+                Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (configuredRepo != null) {
+                        "Termux GitHub-Build ($configuredRepo)"
+                    } else {
+                        "Termux GitHub-Build (.sh)"
+                    }
+                )
+            }
+
+            Text(
+                text = if (configuredRepo != null) {
+                    val tokenHint = if (hasConfiguredToken) " · Token aktiv" else ""
+                    "GitHub-Secret aktiv: $configuredRepo$tokenHint"
+                } else {
+                    "Tipp: GITHUB_REPO (und optional GITHUB_TOKEN) in AI Studio Secrets eintragen."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 

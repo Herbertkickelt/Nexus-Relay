@@ -206,6 +206,28 @@ fun ProjectFilesDownloadDialog(
         }
     }
 
+    val saveGitHubBootstrapLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/x-shellscript")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val result = runCatching {
+                    val script = TermuxScriptExporter.buildGitHubBootstrapScript(context)
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { stream ->
+                            stream.write(script.toByteArray(StandardCharsets.UTF_8))
+                        } ?: error("Zieldatei konnte nicht geöffnet werden.")
+                    }
+                }
+                result.onSuccess {
+                    snackbarHostState.showSnackbar("termux_bootstrap_github_build.sh gespeichert.")
+                }.onFailure { err ->
+                    snackbarHostState.showSnackbar("Fehler: ${err.localizedMessage ?: "Unbekannt"}")
+                }
+            }
+        }
+    }
+
     val filteredFiles = remember(exportInfo.files, selectedCategory, searchQuery) {
         val q = searchQuery.trim().lowercase()
         exportInfo.files.filter { file ->
@@ -302,6 +324,18 @@ fun ProjectFilesDownloadDialog(
                     Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("android-build.yml (GitHub Actions Build)")
+                }
+
+                OutlinedButton(
+                    onClick = { saveGitHubBootstrapLauncher.launch(TermuxScriptExporter.FILE_GITHUB_BOOTSTRAP_SCRIPT) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("all_files_download_github_bootstrap_button")
+                ) {
+                    Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("termux_bootstrap_github_build.sh (GitHub Clone & Build)")
                 }
 
                 if (exportInfo.mediaBundleBytes > 0L) {

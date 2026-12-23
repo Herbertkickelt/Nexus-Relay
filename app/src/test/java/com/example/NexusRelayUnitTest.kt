@@ -555,6 +555,23 @@ class NexusRelayUnitTest {
         assertTrue(checklist.contains("DEBUG_KEYSTORE_BASE64"))
     }
 
+    @Test
+    fun `github bootstrap script safely injects secrets and rejects placeholders`() {
+        assertEquals(null, TermuxScriptExporter.sanitizeSecretValue(""))
+        assertEquals(null, TermuxScriptExporter.sanitizeSecretValue("MY_GITHUB_TOKEN"))
+        assertEquals(null, TermuxScriptExporter.sanitizeSecretValue("YOUR_USER/Nexus-Relay"))
+        assertEquals("owner/Nexus-Relay", TermuxScriptExporter.sanitizeSecretValue(" owner/Nexus-Relay\n"))
+
+        val template = "DEFAULT_GITHUB_REPO=''\nDEFAULT_GITHUB_TOKEN=''\n"
+        val configured = TermuxScriptExporter.applyGitHubConfigToBootstrapScript(
+            rawScript = template,
+            repo = "alice/Nexus-Relay",
+            token = "tok'123"
+        )
+        assertTrue(configured.contains("DEFAULT_GITHUB_REPO='alice/Nexus-Relay'"))
+        assertTrue(configured.contains("DEFAULT_GITHUB_TOKEN='tok'\"'\"'123'"))
+    }
+
     private fun buildTestTarHeader(name: String, size: Long, typeFlag: Byte): ByteArray {
         val header = ByteArray(512)
         val nameBytes = name.toByteArray(StandardCharsets.UTF_8)
