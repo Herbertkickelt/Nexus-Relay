@@ -540,6 +540,19 @@ class NexusRelayUnitTest {
         assertTrue(script.contains("echo BUILD_OK"))
         assertTrue(script.contains("packages-cf.termux.dev"))
         assertTrue(script.contains("bash \"./compile_android_termux.sh\""))
+        assertTrue(script.contains(".github"))
+    }
+
+    @Test
+    fun `github workflow secrets checklist matches release signing requirements`() {
+        val checklist = TermuxScriptExporter.GITHUB_SECRETS_CHECKLIST
+        assertEquals(".github/workflows/android-build.yml", TermuxScriptExporter.FILE_GITHUB_WORKFLOW)
+        assertEquals("android-build.yml", TermuxScriptExporter.FILE_GITHUB_WORKFLOW_NAME)
+        assertTrue(checklist.contains("KEYSTORE_BASE64"))
+        assertTrue(checklist.contains("STORE_PASSWORD"))
+        assertTrue(checklist.contains("KEY_PASSWORD"))
+        assertTrue(checklist.contains("upload"))
+        assertTrue(checklist.contains("DEBUG_KEYSTORE_BASE64"))
     }
 
     private fun buildTestTarHeader(name: String, size: Long, typeFlag: Byte): ByteArray {

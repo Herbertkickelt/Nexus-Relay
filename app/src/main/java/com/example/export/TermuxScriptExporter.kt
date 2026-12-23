@@ -13,7 +13,7 @@ import kotlinx.coroutines.withContext
 enum class ProjectFileCategory(val label: String) {
     ALL("Alle"),
     KOTLIN("Kotlin"),
-    GRADLE("Gradle & Build"),
+    GRADLE("Gradle & CI"),
     MEDIA("Medien"),
     OTHER("Sonstige")
 }
@@ -41,6 +41,14 @@ object TermuxScriptExporter {
     const val ASSET_MEDIA_BUNDLE = "termux_media_bundle.tar.gz"
     const val FILE_COMPILE_SCRIPT = "compile_android_termux.sh"
     const val FILE_ALL_IN_ONE_SCRIPT = "nexusrelay_all_in_one.sh"
+    const val FILE_GITHUB_WORKFLOW = ".github/workflows/android-build.yml"
+    const val FILE_GITHUB_WORKFLOW_NAME = "android-build.yml"
+    const val GITHUB_SECRETS_CHECKLIST =
+        "GitHub Secrets (Settings -> Secrets and variables -> Actions):\n" +
+            "- KEYSTORE_BASE64 (Base64 der .jks-Datei mit Alias 'upload')\n" +
+            "- STORE_PASSWORD\n" +
+            "- KEY_PASSWORD\n" +
+            "- Optional: DEBUG_KEYSTORE_BASE64"
     private const val ASSET_MANIFEST = "termux_bundle_manifest.txt"
 
     suspend fun loadExportInfo(context: Context): TermuxExportInfo = withContext(Dispatchers.IO) {
@@ -128,6 +136,12 @@ object TermuxScriptExporter {
     suspend fun buildCompileAndroidScript(context: Context): String {
         val bytes = extractEntryBytesByPath(context, FILE_COMPILE_SCRIPT, fromMediaBundle = false)
             ?: error("$FILE_COMPILE_SCRIPT wurde im Projekt-Bundle nicht gefunden.")
+        return String(bytes, StandardCharsets.UTF_8)
+    }
+
+    suspend fun buildGitHubWorkflow(context: Context): String {
+        val bytes = extractEntryBytesByPath(context, FILE_GITHUB_WORKFLOW, fromMediaBundle = false)
+            ?: error("$FILE_GITHUB_WORKFLOW wurde im Projekt-Bundle nicht gefunden.")
         return String(bytes, StandardCharsets.UTF_8)
     }
 
@@ -232,7 +246,8 @@ object TermuxScriptExporter {
                 ProjectFileCategory.MEDIA
             lower.endsWith(".kt") || (lower.endsWith(".kts") && path.contains("src/")) ->
                 ProjectFileCategory.KOTLIN
-            lower.endsWith(".gradle.kts") || lower.endsWith(".toml") || lower.endsWith(".sh") || lower.endsWith("gradle.properties") ->
+            lower.endsWith(".gradle.kts") || lower.endsWith(".toml") || lower.endsWith(".sh") ||
+                lower.endsWith(".yml") || lower.endsWith(".yaml") || lower.endsWith("gradle.properties") ->
                 ProjectFileCategory.GRADLE
             else -> ProjectFileCategory.OTHER
         }
@@ -240,7 +255,7 @@ object TermuxScriptExporter {
 
     private fun isTextExtension(fileName: String): Boolean {
         val ext = fileName.substringAfterLast('.', "").lowercase()
-        return ext in setOf("kt", "kts", "xml", "json", "toml", "properties", "pro", "txt", "md", "gitignore", "example", "sh") ||
+        return ext in setOf("kt", "kts", "xml", "json", "toml", "properties", "pro", "txt", "md", "gitignore", "example", "sh", "yml", "yaml") ||
             fileName.startsWith(".")
     }
 
@@ -435,7 +450,7 @@ object TermuxScriptExporter {
         appendLine("  if [ -f \"settings.gradle.kts\" ] || [ -f \"app/build.gradle.kts\" ]; then")
         appendLine("    BACKUP_DIR=\".nexusrelay_backup_\$(date +%Y%m%d_%H%M%S)\"")
         appendLine("    mkdir -p \"\$BACKUP_DIR\"")
-        appendLine("    for item in settings.gradle.kts build.gradle.kts gradle.properties compile_android_termux.sh app gradle metadata.json; do")
+        appendLine("    for item in settings.gradle.kts build.gradle.kts gradle.properties compile_android_termux.sh app gradle .github metadata.json; do")
         appendLine("      [ -e \"\$item\" ] && cp -r \"\$item\" \"\$BACKUP_DIR/\"")
         appendLine("    done")
         appendLine("    echo \"Backup erstellt unter: \$BACKUP_DIR\"")
@@ -523,7 +538,7 @@ object TermuxScriptExporter {
         appendLine("if [ -f \"settings.gradle.kts\" ] || [ -f \"app/build.gradle.kts\" ]; then")
         appendLine("  BACKUP_DIR=\".nexusrelay_backup_\$(date +%Y%m%d_%H%M%S)\"")
         appendLine("  mkdir -p \"\$BACKUP_DIR\"")
-        appendLine("  for item in settings.gradle.kts build.gradle.kts gradle.properties compile_android_termux.sh app gradle metadata.json; do")
+        appendLine("  for item in settings.gradle.kts build.gradle.kts gradle.properties compile_android_termux.sh app gradle .github metadata.json; do")
         appendLine("    [ -e \"\$item\" ] && cp -r \"\$item\" \"\$BACKUP_DIR/\"")
         appendLine("  done")
         appendLine("  echo \"Bestehende Projektdateien gesichert unter: \$BACKUP_DIR\"")

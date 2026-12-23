@@ -1,0 +1,253 @@
+name: Android Build (NexusRelay)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      build_release:
+        description: "Release-APK & AAB bauen (benötigt Signing-Secrets)"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: android-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: "17"
+  GRADLE_FALLBACK_VERSION: "9.3.1"
+  COMPILE_SDK_API: "36"
+  BUILD_TOOLS_VER: "36.0.0"
+
+jobs:
+  build:
+    name: Build, Tests & APK/AAB
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: JDK 17 (Temurin) einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Android SDK prüfen & Komponenten installieren
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+
+      - name: Gradle & Cache einrichten
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Gradle-Befehl ermitteln (Wrapper oder Fallback 9.3.1)
+        id: gradle_cmd
+        shell: bash
+        run: |
+          if [ -f "gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x gradlew
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+            echo "Verwende Repository-Gradle-Wrapper (./gradlew)"
+          else
+            GRADLE_HOME_DIR="$RUNNER_TEMP/gradle-${GRADLE_FALLBACK_VERSION}"
+            if [ ! -x "$GRADLE_HOME_DIR/bin/gradle" ]; then
+              echo "gradle-wrapper.jar fehlt – lade Gradle ${GRADLE_FALLBACK_VERSION}..."
+              curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_FALLBACK_VERSION}-bin.zip" -o "$RUNNER_TEMP/gradle.zip"
+              unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+              rm -f "$RUNNER_TEMP/gradle.zip"
+            fi
+            echo "cmd=$GRADLE_HOME_DIR/bin/gradle" >> "$GITHUB_OUTPUT"
+            echo "Verwende Fallback-Gradle ($GRADLE_HOME_DIR/bin/gradle)"
+          fi
+
+      - name: .env aus .env.example initialisieren
+        shell: bash
+        run: |
+          if [ ! -f ".env" ] && [ -f ".env.example" ]; then
+            cp .env.example .env
+            echo ".env wurde aus .env.example angelegt."
+          fi
+
+      - name: Debug-Keystore bereitstellen (Secret → Repo-Base64 → keytool)
+        shell: bash
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -f "debug.keystore" ] && [ -s "debug.keystore" ]; then
+            echo "Vorhandener debug.keystore wird verwendet."
+          elif [ -n "${DEBUG_KEYSTORE_BASE64}" ]; then
+            printf '%s' "${DEBUG_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 -d > debug.keystore
+            chmod 600 debug.keystore
+            echo "debug.keystore aus GitHub Secret DEBUG_KEYSTORE_BASE64 wiederhergestellt."
+          elif [ -f "debug.keystore.base64" ] && [ -s "debug.keystore.base64" ]; then
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+            chmod 600 debug.keystore
+            echo "debug.keystore aus debug.keystore.base64 wiederhergestellt."
+          else
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            chmod 600 debug.keystore
+            echo "Frischer Debug-Keystore via keytool erzeugt."
+          fi
+
+      - name: Signing-Secrets für Release prüfen & temporären Keystore vorbereiten
+        id: release_signing
+        shell: bash
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          DISPATCH_BUILD_RELEASE: ${{ github.event.inputs.build_release }}
+        run: |
+          set -euo pipefail
+          if [ "${DISPATCH_BUILD_RELEASE:-true}" = "false" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "reason=Manuell deaktiviert (build_release=false)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -n "${RELEASE_KEYSTORE_B64}" ] && [ -n "${RELEASE_STORE_PASSWORD}" ] && [ -n "${RELEASE_KEY_PASSWORD}" ]; then
+            TEMP_KS="$RUNNER_TEMP/nexusrelay-upload-key.jks"
+            printf '%s' "${RELEASE_KEYSTORE_B64}" | tr -d '[:space:]' | base64 -d > "$TEMP_KS"
+            chmod 600 "$TEMP_KS"
+            echo "keystore_path=$TEMP_KS" >> "$GITHUB_OUTPUT"
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "reason=Release-Signierung aktiv (Alias: upload)" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "reason=Secrets fehlen (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) – nur Debug-APK erstellt" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Debug-APK kompilieren
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${{ steps.gradle_cmd.outputs.cmd }}" :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Unit- & Robolectric-Tests ausführen
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${{ steps.gradle_cmd.outputs.cmd }}" :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Android Lint prüfen
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${{ steps.gradle_cmd.outputs.cmd }}" :app:lintDebug --no-daemon --stacktrace
+
+      - name: Signierte Release-APK & AAB erstellen (falls Secrets gesetzt)
+        if: steps.release_signing.outputs.enabled == 'true'
+        shell: bash
+        env:
+          KEYSTORE_PATH: ${{ steps.release_signing.outputs.keystore_path }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          "${{ steps.gradle_cmd.outputs.cmd }}" :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+
+      - name: Temporäre Keystores sicher entfernen
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/nexusrelay-upload-key.jks" || true
+          if [ -n "${GITHUB_ACTIONS:-}" ]; then
+            rm -f debug.keystore || true
+          fi
+
+      - name: Build-Zusammenfassung & SHA-256 schreiben
+        if: always()
+        shell: bash
+        env:
+          RELEASE_ENABLED: ${{ steps.release_signing.outputs.enabled }}
+          RELEASE_REASON: ${{ steps.release_signing.outputs.reason }}
+        run: |
+          {
+            echo "## NexusRelay Android Build"
+            echo ""
+            echo "| Artefakt | Status | Größe | SHA-256 |"
+            echo "| --- | --- | --- | --- |"
+            for f in \
+              "app/build/outputs/apk/debug/app-debug.apk" \
+              "app/build/outputs/apk/release/app-release.apk" \
+              "app/build/outputs/bundle/release/app-release.aab"; do
+              if [ -s "$f" ]; then
+                SZ="$(du -h "$f" | cut -f1)"
+                SUM="$(sha256sum "$f" | awk '{print $1}')"
+                echo "| \`$(basename "$f")\` | Erstellt | ${SZ} | \`${SUM}\` |"
+              else
+                echo "| \`$(basename "$f")\` | Übersprungen / nicht vorhanden | – | – |"
+              fi
+            done
+            echo ""
+            echo "**Release-Signierung:** ${RELEASE_REASON}"
+            if [ "${RELEASE_ENABLED}" != "true" ]; then
+              echo ""
+              echo "> **Hinweis für Release-APK/AAB:** In *Settings → Secrets and variables → Actions* folgende Secrets setzen (Keystore-Alias muss \`upload\` sein):"
+              echo "> - \`KEYSTORE_BASE64\` (Base64 der \`.jks\`-Datei)"
+              echo "> - \`STORE_PASSWORD\`"
+              echo "> - \`KEY_PASSWORD\`"
+              echo "> - Optional: \`DEBUG_KEYSTORE_BASE64\` für konsistente Debug-Updates"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Debug-APK hochladen
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexusRelay-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Release-APK hochladen
+        if: success() && steps.release_signing.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexusRelay-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Release-AAB hochladen
+        if: success() && steps.release_signing.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexusRelay-release-aab
+          path: app/build/outputs/bundle/release/app-release.aab
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Test- & Lint-Berichte hochladen
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexusRelay-reports
+          path: |
+            app/build/reports/lint-results-debug.html
+            app/build/reports/tests/testDebugUnitTest/
+          retention-days: 14
+          if-no-files-found: ignore

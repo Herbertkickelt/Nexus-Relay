@@ -22,6 +22,7 @@ import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
@@ -183,6 +184,28 @@ fun ProjectFilesDownloadDialog(
         }
     }
 
+    val saveGitHubWorkflowLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/x-yaml")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val result = runCatching {
+                    val workflowYaml = TermuxScriptExporter.buildGitHubWorkflow(context)
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { stream ->
+                            stream.write(workflowYaml.toByteArray(StandardCharsets.UTF_8))
+                        } ?: error("Zieldatei konnte nicht geöffnet werden.")
+                    }
+                }
+                result.onSuccess {
+                    snackbarHostState.showSnackbar("android-build.yml gespeichert.")
+                }.onFailure { err ->
+                    snackbarHostState.showSnackbar("Fehler: ${err.localizedMessage ?: "Unbekannt"}")
+                }
+            }
+        }
+    }
+
     val filteredFiles = remember(exportInfo.files, selectedCategory, searchQuery) {
         val q = searchQuery.trim().lowercase()
         exportInfo.files.filter { file ->
@@ -267,6 +290,18 @@ fun ProjectFilesDownloadDialog(
                     Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("compile_android_termux.sh (Android APK-Build)")
+                }
+
+                OutlinedButton(
+                    onClick = { saveGitHubWorkflowLauncher.launch(TermuxScriptExporter.FILE_GITHUB_WORKFLOW_NAME) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("all_files_download_github_workflow_button")
+                ) {
+                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("android-build.yml (GitHub Actions Build)")
                 }
 
                 if (exportInfo.mediaBundleBytes > 0L) {

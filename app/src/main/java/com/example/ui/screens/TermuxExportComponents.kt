@@ -16,9 +16,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderZip
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Terminal
@@ -36,6 +38,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -139,6 +142,30 @@ fun TermuxExportCard(
                 isExporting = false
                 result.onSuccess {
                     snackbarHostState.showSnackbar("All-in-One-Skript gespeichert: nexusrelay_all_in_one.sh")
+                }.onFailure { err ->
+                    snackbarHostState.showSnackbar("Fehler beim Speichern: ${err.localizedMessage ?: "Unbekannt"}")
+                }
+            }
+        }
+    }
+
+    val saveGitHubWorkflowLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/x-yaml")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                isExporting = true
+                val result = runCatching {
+                    val workflowYaml = TermuxScriptExporter.buildGitHubWorkflow(context)
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { stream ->
+                            stream.write(workflowYaml.toByteArray(StandardCharsets.UTF_8))
+                        } ?: error("Ziel-Datei konnte nicht geöffnet werden.")
+                    }
+                }
+                isExporting = false
+                result.onSuccess {
+                    snackbarHostState.showSnackbar("GitHub-Workflow gespeichert: android-build.yml")
                 }.onFailure { err ->
                     snackbarHostState.showSnackbar("Fehler beim Speichern: ${err.localizedMessage ?: "Unbekannt"}")
                 }
@@ -356,6 +383,51 @@ fun TermuxExportCard(
                     modifier = Modifier.testTag("preview_termux_script_button")
                 ) {
                     Icon(Icons.Default.Visibility, contentDescription = "Skript-Vorschau", modifier = Modifier.size(18.dp))
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = { saveGitHubWorkflowLauncher.launch(TermuxScriptExporter.FILE_GITHUB_WORKFLOW_NAME) },
+                    enabled = !isExporting && exportInfo.files.isNotEmpty(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("download_github_workflow_button")
+                ) {
+                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("GitHub Workflow")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            val res = ClipboardHelper.copyText(
+                                context = context,
+                                label = "NexusRelay GitHub Secrets",
+                                text = TermuxScriptExporter.GITHUB_SECRETS_CHECKLIST,
+                                isSensitive = false
+                            )
+                            res.onSuccess {
+                                snackbarHostState.showSnackbar("GitHub-Secrets-Liste in Zwischenablage kopiert.")
+                            }.onFailure { err ->
+                                snackbarHostState.showSnackbar("Kopieren fehlgeschlagen: ${err.localizedMessage ?: "Unbekannt"}")
+                            }
+                        }
+                    },
+                    enabled = !isExporting,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("copy_github_secrets_button")
+                ) {
+                    Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Secrets-Liste")
                 }
             }
         }
