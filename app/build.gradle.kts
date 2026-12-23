@@ -25,12 +25,18 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    val configuredGithubRepo = ((project.findProperty("GITHUB_REPO") as String?)
-      ?: System.getenv("GITHUB_REPO")
-      ?: "")
-      .replace("\"", "")
+    val rawGithubRepo = providers.gradleProperty("GITHUB_REPO")
+      .orElse(providers.environmentVariable("GITHUB_REPO"))
+      .orElse("")
+      .get()
+      .replace("\r", "")
+      .replace("\n", "")
       .trim()
-    buildConfigField("String", "GITHUB_REPO", "\"$configuredGithubRepo\"")
+    val escapedGithubRepo = rawGithubRepo
+      .replace("\\", "\\\\")
+      .replace("\"", "\\\"")
+      .replace("$", "\\$")
+    buildConfigField("String", "GITHUB_REPO", "\"$escapedGithubRepo\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -102,6 +108,24 @@ abstract class GenerateTermuxBundlesTask : DefaultTask() {
     val allSorted = sourceFiles.files
       .filter { it.isFile }
       .sortedBy { it.relativeTo(root).invariantSeparatorsPath }
+
+    val relativePaths = allSorted.map { it.relativeTo(root).invariantSeparatorsPath }.toSet()
+    val requiredBundlePaths = listOf(
+      "settings.gradle.kts",
+      "build.gradle.kts",
+      "app/build.gradle.kts",
+      "gradle.properties",
+      "app/proguard-rules.pro",
+      "compile_android_termux.sh",
+      "termux_bootstrap_github_build.sh",
+      ".github/workflows/android-build.yml",
+      ".gitattributes",
+      "BUILD_RULES.md"
+    )
+    val missingRequired = requiredBundlePaths.filterNot { it in relativePaths }
+    if (missingRequired.isNotEmpty()) {
+      logger.warn("GenerateTermuxBundlesTask: fehlende erwartete Bundle-Dateien: {}", missingRequired.joinToString(", "))
+    }
 
     val coreFiles = allSorted.filterNot { it.extension.lowercase() in mediaExtensions }
     val mediaFiles = allSorted.filter { it.extension.lowercase() in mediaExtensions }
@@ -211,6 +235,8 @@ val generateTermuxBundles = tasks.register<GenerateTermuxBundlesTask>("generateT
       "gradle.properties",
       ".env.example",
       ".gitignore",
+      ".gitattributes",
+      "BUILD_RULES.md",
       "metadata.json",
       "compile_android_termux.sh",
       "termux_bootstrap_github_build.sh",

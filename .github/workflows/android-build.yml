@@ -100,6 +100,25 @@ jobs:
             echo ".env wurde aus .env.example angelegt (GITHUB_REPO=${GITHUB_REPO:-})."
           fi
 
+      - name: Compile- & Install-Preflight-Regeln prüfen
+        shell: bash
+        run: |
+          set -euo pipefail
+          for script in gradlew compile_android_termux.sh termux_bootstrap_github_build.sh; do
+            if [ -f "$script" ] && grep -q $'\r' "$script"; then
+              echo "[FEHLER] CRLF-Zeilenumbrüche in $script erkannt (Rule E41)." >&2
+              exit 1
+            fi
+          done
+          for envfile in .env.example .env; do
+            if [ -f "$envfile" ] && grep -qE '^[A-Za-z_][A-Za-z0-9_]*=[[:space:]]*$' "$envfile"; then
+              echo "[FEHLER] Leere unkommentierte Variable (KEY=) in $envfile erkannt (Rule A1)." >&2
+              exit 1
+            fi
+          done
+          bash -n compile_android_termux.sh termux_bootstrap_github_build.sh
+          echo "[OK] Preflight-Regeln (LF, .env, bash -n) bestanden."
+
       - name: Debug-Keystore bereitstellen (Secret → Repo-Base64 → keytool)
         shell: bash
         env:
@@ -163,6 +182,10 @@ jobs:
         run: |
           set -euo pipefail
           "${{ steps.gradle_cmd.outputs.cmd }}" :app:assembleDebug --no-daemon --stacktrace
+          APKSIGNER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/${BUILD_TOOLS_VER}/apksigner"
+          if [ -x "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/debug/app-debug.apk
+          fi
 
       - name: Unit- & Robolectric-Tests ausführen
         shell: bash

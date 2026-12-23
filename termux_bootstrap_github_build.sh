@@ -21,6 +21,9 @@ SKIP_BUILD=0
 BUILD_RELEASE=0
 SYNC_SECRETS=0
 FAST_APK=0
+PREFLIGHT_ONLY=0
+REINSTALL_CLEAN=0
+APP_ID="com.aistudio.nexusrelay.kvnxmq"
 ASKPASS_SCRIPT=""
 
 cleanup_askpass() {
@@ -44,6 +47,8 @@ Options:
   --fast-apk               Download latest GitHub Actions APK artifact if available
   --release                Also compile release APK/AAB if upload keystore + passwords exist
   --sync-secrets           Push keystore secrets to GitHub Actions via gh CLI
+  --preflight-only         Validate device, JDK, aapt2, SDK, and repo build rules without compiling
+  --reinstall-clean        Auto-uninstall old package if adb hits signature mismatch
   --skip-build             Only scan hardware, install dependencies, and sync repo
   --no-save-token          Do not save prompted token in ~/.config/nexusrelay/github.env
   --no-apk-copy            Do not copy built APK to ~/storage/downloads
@@ -77,6 +82,8 @@ while [ "$#" -gt 0 ]; do
     --fast-apk) FAST_APK=1 ;;
     --release) BUILD_RELEASE=1 ;;
     --sync-secrets) SYNC_SECRETS=1 ;;
+    --preflight-only) PREFLIGHT_ONLY=1 ;;
+    --reinstall-clean) REINSTALL_CLEAN=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
     --no-save-token) NO_SAVE_TOKEN=1 ;;
     --no-apk-copy) NO_APK_COPY=1 ;;
@@ -313,9 +320,18 @@ if ! resolve_java_env; then
   echo "[ERROR] Java JDK 17/21 could not be activated." >&2
   exit 1
 fi
-echo "[OK] JAVA_HOME=$JAVA_HOME"
+JAVA_VER_LINE="$(java -version 2>&1 | head -n 1 || true)"
+JAVA_MAJOR="$(printf '%s' "$JAVA_VER_LINE" | sed -nE 's/.*version "([0-9]+).*/\1/p')"
+if [ -n "$JAVA_MAJOR" ] && [ "$JAVA_MAJOR" -lt 17 ] 2>/dev/null; then
+  echo "[ERROR] Java $JAVA_MAJOR detected ($JAVA_VER_LINE), AGP 9.1.1 requires JDK 17+ (JDK 21 recommended)." >&2
+  exit 1
+fi
+echo "[OK] JAVA_HOME=$JAVA_HOME ($JAVA_VER_LINE)"
 
-# AAPT2 pre-flight verification & wrapper (fixes Aapt2Daemon unexpected exit on Termux)
+SH_BIN="$PREFIX_DIR/bin/sh"
+[ -x "$SH_BIN" ] || SH_BIN="/bin/sh"
+
+# AAPT2 pre-flight verification (ABI + Shared Libs + Daemon smoke test)
 export LD_LIBRARY_PATH="$PREFIX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 AAPT2_REAL="$(command -v aapt2 || true)"
 if [ -z "$AAPT2_REAL" ] || ! "$AAPT2_REAL" version >/dev/null 2>&1; then
@@ -331,15 +347,29 @@ if [ -z "$AAPT2_REAL" ] || ! "$AAPT2_REAL" version >/dev/null 2>&1; then
   "$AAPT2_REAL" version 2>&1 || true
   exit 1
 fi
+if command -v file >/dev/null 2>&1; then
+  AAPT2_INFO="$(file -L "$AAPT2_REAL" 2>/dev/null || true)"
+  case "$ARCH" in
+    aarch64|arm64)
+      if printf '%s' "$AAPT2_INFO" | grep -qiE 'x86-64|x86_64|80386'; then
+        echo "[ERROR] Wrong ABI for aapt2 on ARM64: $AAPT2_INFO" >&2
+        exit 1
+      fi
+      ;;
+  esac
+fi
 mkdir -p "$HOME/.nexusrelay_tools"
 AAPT2_WRAPPER="$HOME/.nexusrelay_tools/aapt2_termux_wrapper.sh"
 cat <<AAPT_WRAP_EOF > "$AAPT2_WRAPPER"
-#!/data/data/com.termux/files/usr/bin/sh
+#!${SH_BIN}
 export LD_LIBRARY_PATH="$PREFIX_DIR/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 exec "$AAPT2_REAL" "\$@"
 AAPT_WRAP_EOF
 chmod +x "$AAPT2_WRAPPER"
 echo "[OK] aapt2 verified: $("$AAPT2_WRAPPER" version 2>&1 | head -n 1)"
+if command -v timeout >/dev/null 2>&1; then
+  printf 'quit\n' | timeout 4 "$AAPT2_WRAPPER" daemon >/dev/null 2>&1 || true
+fi
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
 
 if ! command -v adb >/dev/null 2>&1; then
@@ -558,8 +588,14 @@ if [ "$FAST_APK" -eq 1 ] && command -v gh >/dev/null 2>&1; then
         cp "$FOUND_APK" "$DL_DIR/NexusRelay-debug.apk"
         rm -rf "$TMP_ART_DIR"
         echo "[SUCCESS] GitHub Actions APK geladen: $DL_DIR/NexusRelay-debug.apk"
-        if [ "$NO_INSTALL" -ne 1 ] && command -v termux-open >/dev/null 2>&1; then
-          termux-open "$DL_DIR/NexusRelay-debug.apk" || true
+        if [ "$NO_INSTALL" -ne 1 ]; then
+          if command -v adb >/dev/null 2>&1 && adb get-state 2>/dev/null | grep -q '^device$'; then
+            adb install -r "$DL_DIR/NexusRelay-debug.apk" || true
+          elif command -v termux-open >/dev/null 2>&1; then
+            if ! termux-open --content-type application/vnd.android.package-archive "$DL_DIR/NexusRelay-debug.apk" 2>/dev/null; then
+              termux-open "$DL_DIR/NexusRelay-debug.apk" || true
+            fi
+          fi
         fi
         exit 0
       fi
@@ -571,11 +607,11 @@ fi
 
 if [ -n "$EFFECTIVE_TOKEN" ]; then
   ASKPASS_SCRIPT="$(mktemp -t gh_askpass_XXXXXX.sh)"
-  cat <<'ASKPASS_EOF' > "$ASKPASS_SCRIPT"
-#!/data/data/com.termux/files/usr/bin/sh
-case "$1" in
+  cat <<ASKPASS_EOF > "$ASKPASS_SCRIPT"
+#!${SH_BIN}
+case "\$1" in
   *Username*|*username*) printf '%s\n' "x-access-token" ;;
-  *) printf '%s\n' "${NEXUS_GH_TOKEN_ENV:-}" ;;
+  *) printf '%s\n' "\${NEXUS_GH_TOKEN_ENV:-}" ;;
 esac
 ASKPASS_EOF
   chmod 700 "$ASKPASS_SCRIPT"
@@ -639,12 +675,30 @@ echo "============================================================"
 echo " 5/5 Configure, Sync & Compile APK"
 echo "============================================================"
 
+# Defensive CRLF cleanup (Rule E41)
+for lf_file in gradlew compile_android_termux.sh termux_bootstrap_github_build.sh .env .env.example; do
+  if [ -f "$lf_file" ] && grep -q $'\r' "$lf_file" 2>/dev/null; then
+    tr -d '\r' < "$lf_file" > "${lf_file}.tmp_lf" && mv "${lf_file}.tmp_lf" "$lf_file"
+  fi
+done
+
 echo "sdk.dir=$ANDROID_HOME" > local.properties
 if [ ! -f ".env" ] && [ -f ".env.example" ]; then
   cp .env.example .env
 fi
+for envfile in .env.example .env; do
+  if [ -f "$envfile" ] && grep -qE '^[A-Za-z_][A-Za-z0-9_]*=[[:space:]]*$' "$envfile"; then
+    echo "[ERROR] Empty uncommented variable (KEY=) found in $envfile – breaks BuildConfig compilation." >&2
+    exit 1
+  fi
+done
 
-if [ ! -f "debug.keystore" ]; then
+# Remove orphaned Gradle lock files only when no Gradle process is running (Rule A8)
+if ! pgrep -f 'GradleDaemon|GradleWrapperMain' >/dev/null 2>&1; then
+  find .gradle "$HOME/.gradle/caches" -maxdepth 4 -name '*.lock' -type f -delete 2>/dev/null || true
+fi
+
+if [ ! -s "debug.keystore" ]; then
   if [ -f "debug.keystore.base64" ] && [ -s "debug.keystore.base64" ]; then
     tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
     chmod 600 debug.keystore
@@ -680,19 +734,19 @@ if [ "$SYNC_SECRETS" -eq 1 ]; then
 fi
 
 GRADLE_VERSION_REQ="9.3.1"
-GRADLE_CMD=""
-if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
-  chmod +x ./gradlew
-  GRADLE_CMD="./gradlew"
+GRADLE_RUNNER=()
+if [ -f "./gradlew" ] && [ -s "gradle/wrapper/gradle-wrapper.jar" ]; then
+  chmod +x ./gradlew || true
+  GRADLE_RUNNER=("$SH_BIN" "./gradlew")
 elif command -v gradle >/dev/null 2>&1; then
   SYS_VER="$(gradle --version 2>/dev/null | awk '/^Gradle /{print $2; exit}' || true)"
   SYS_MAJOR="${SYS_VER%%.*}"
   if [ -n "$SYS_MAJOR" ] && [ "$SYS_MAJOR" -ge 9 ] 2>/dev/null; then
-    GRADLE_CMD="gradle"
+    GRADLE_RUNNER=("gradle")
   fi
 fi
 
-if [ -z "$GRADLE_CMD" ]; then
+if [ "${#GRADLE_RUNNER[@]}" -eq 0 ]; then
   GRADLE_DIR="$HOME/.nexusrelay_tools/gradle-$GRADLE_VERSION_REQ"
   if [ ! -x "$GRADLE_DIR/bin/gradle" ]; then
     echo "[INFO] Downloading Gradle $GRADLE_VERSION_REQ..."
@@ -703,7 +757,12 @@ if [ -z "$GRADLE_CMD" ]; then
     rm -f "$TMP_G"
     chmod +x "$GRADLE_DIR/bin/gradle"
   fi
-  GRADLE_CMD="$GRADLE_DIR/bin/gradle"
+  GRADLE_RUNNER=("$GRADLE_DIR/bin/gradle")
+fi
+
+if [ "$PREFLIGHT_ONLY" -eq 1 ]; then
+  echo "[OK] Termux Compile- & Install-Preflight passed (Java $JAVA_MAJOR, SDK 36.1, aapt2, ${GRADLE_RUNNER[*]})."
+  exit 0
 fi
 
 GRADLE_TASKS=(":app:assembleDebug")
@@ -729,13 +788,21 @@ if [ -n "$AAPT2_BIN" ]; then
 fi
 
 export GITHUB_REPO="$REPO_SLUG"
-echo "[INFO] Running: $GRADLE_CMD ${GRADLE_FLAGS[*]}"
-"$GRADLE_CMD" "${GRADLE_FLAGS[@]}"
+echo "[INFO] Running: ${GRADLE_RUNNER[*]} ${GRADLE_FLAGS[*]}"
+"${GRADLE_RUNNER[@]}" "${GRADLE_FLAGS[@]}"
 
 APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
 if [ ! -s "$APK_PATH" ]; then
   echo "[ERROR] Build finished, but APK not found at: $APK_PATH" >&2
   exit 1
+fi
+
+APKSIGNER_BIN="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+if [ -x "$APKSIGNER_BIN" ]; then
+  "$APKSIGNER_BIN" verify --print-certs "$APK_PATH" || {
+    echo "[ERROR] APK signature verification failed – Android PackageInstaller will reject unsigned/corrupt APK." >&2
+    exit 1
+  }
 fi
 
 APK_SIZE="$(du -h "$APK_PATH" | cut -f1)"
@@ -749,26 +816,56 @@ echo "Size   : $APK_SIZE"
 echo "SHA256 : $APK_SHA"
 
 FINAL_APK="$PWD/$APK_PATH"
-if [ "$NO_APK_COPY" -ne 1 ] && [ -d "$HOME/storage/downloads" ]; then
-  if cp "$APK_PATH" "$HOME/storage/downloads/NexusRelay-debug.apk" 2>/dev/null; then
-    FINAL_APK="$HOME/storage/downloads/NexusRelay-debug.apk"
-    echo "Copied : $FINAL_APK"
+if [ "$NO_APK_COPY" -ne 1 ]; then
+  if [ ! -d "$HOME/storage/downloads" ] && [ -t 0 ] && command -v termux-setup-storage >/dev/null 2>&1; then
+    termux-setup-storage || true
+    sleep 1
+  fi
+  if [ -d "$HOME/storage/downloads" ]; then
+    if cp "$APK_PATH" "$HOME/storage/downloads/NexusRelay-debug.apk" 2>/dev/null; then
+      FINAL_APK="$HOME/storage/downloads/NexusRelay-debug.apk"
+      echo "Copied : $FINAL_APK"
+    fi
   fi
 fi
 
 if [ "$NO_INSTALL" -ne 1 ]; then
   if command -v adb >/dev/null 2>&1 && adb get-state 2>/dev/null | grep -q '^device$'; then
     echo "[INFO] Installing APK via adb..."
-    adb install -r "$APK_PATH" || true
+    ADB_OUT="$(adb install -r "$APK_PATH" 2>&1 || true)"
+    printf '%s\n' "$ADB_OUT"
+    if printf '%s' "$ADB_OUT" | grep -qE 'INSTALL_FAILED_UPDATE_INCOMPATIBLE|INSTALL_FAILED_VERSION_DOWNGRADE'; then
+      echo "[WARN] Signature mismatch against already-installed $APP_ID!"
+      if [ "$REINSTALL_CLEAN" -eq 1 ]; then
+        echo "[INFO] Uninstalling existing package and reinstalling (--reinstall-clean)..."
+        adb uninstall "$APP_ID" || true
+        adb install "$APK_PATH"
+      elif [ -t 0 ]; then
+        read -r -p "Uninstall existing $APP_ID and reinstall cleanly? [J/n]: " UNINST_ANS
+        UNINST_ANS="${UNINST_ANS:-j}"
+        case "$UNINST_ANS" in
+          j|J|y|Y|yes|YES)
+            adb uninstall "$APP_ID" || true
+            adb install "$APK_PATH"
+            ;;
+        esac
+      fi
+    fi
   elif command -v termux-open >/dev/null 2>&1; then
     echo "[INFO] Launching Android APK installer..."
-    termux-open "$FINAL_APK" || true
+    if ! termux-open --content-type application/vnd.android.package-archive "$FINAL_APK" 2>/dev/null; then
+      termux-open "$FINAL_APK" || true
+    fi
   fi
 fi
 
 echo ""
 echo "Manual install command:"
-echo "  termux-open \"$FINAL_APK\""
+echo "  termux-open --content-type application/vnd.android.package-archive \"$FINAL_APK\""
+echo "If Android shows 'App not installed':"
+echo "  1) Enable Settings -> Apps -> Termux -> Install unknown apps"
+echo "  2) If upgrading from an older keystore signature, uninstall old NexusRelay first"
+echo "  3) Or open Downloads/NexusRelay-debug.apk directly in your Android Files app"
 echo "Crash diagnostics (after connecting Wireless Debugging / adb):"
 echo "  adb logcat -d -s AndroidRuntime:E *:F | tail -n 80"
 echo "============================================================"

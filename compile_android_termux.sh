@@ -7,6 +7,25 @@ echo " NexusRelay – Automatisierter Termux Android-Build"
 echo "================================================="
 
 ORIG_DIR="$PWD"
+PREFLIGHT_ONLY=0
+REINSTALL_CLEAN=0
+APP_ID="com.aistudio.nexusrelay.kvnxmq"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --preflight-only) PREFLIGHT_ONLY=1 ;;
+    --reinstall-clean) REINSTALL_CLEAN=1 ;;
+    -h|--help)
+      echo "Aufruf: bash compile_android_termux.sh [--preflight-only] [--reinstall-clean]"
+      exit 0
+      ;;
+    *)
+      echo "[WARN] Unbekannte Option ignoriert: $1"
+      ;;
+  esac
+  shift
+done
+
 echo "Startverzeichnis: $ORIG_DIR"
 
 if [ ! -f "settings.gradle.kts" ] || [ ! -f "app/build.gradle.kts" ]; then
@@ -176,9 +195,18 @@ if ! resolve_java_env; then
   echo "Tipp: Bitte 'pkg install openjdk-21' (oder openjdk-17) prüfen und JAVA_HOME setzen." >&2
   exit 1
 fi
-echo "Nutze JAVA_HOME: $JAVA_HOME"
+JAVA_VER_LINE="$(java -version 2>&1 | head -n 1 || true)"
+JAVA_MAJOR="$(printf '%s' "$JAVA_VER_LINE" | sed -nE 's/.*version "([0-9]+).*/\1/p')"
+if [ -n "$JAVA_MAJOR" ] && [ "$JAVA_MAJOR" -lt 17 ] 2>/dev/null; then
+  echo "[FEHLER] Java $JAVA_MAJOR erkannt ($JAVA_VER_LINE), AGP 9.1.1 benötigt mindestens JDK 17 (empfohlen JDK 21)." >&2
+  exit 1
+fi
+echo "Nutze JAVA_HOME: $JAVA_HOME ($JAVA_VER_LINE)"
 
-# AAPT2 Funktionsprüfung (verhindert späten Abbruch nach Minuten durch fehlende Shared Libs)
+SH_BIN="$PREFIX_DIR/bin/sh"
+[ -x "$SH_BIN" ] || SH_BIN="/bin/sh"
+
+# AAPT2 Funktionsprüfung (ABI, Shared Libs & Daemon-Start prüfen)
 export LD_LIBRARY_PATH="$PREFIX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 AAPT2_REAL="$(command -v aapt2 || true)"
 if [ -z "$AAPT2_REAL" ] || ! "$AAPT2_REAL" version >/dev/null 2>&1; then
@@ -194,15 +222,30 @@ if [ -z "$AAPT2_REAL" ] || ! "$AAPT2_REAL" version >/dev/null 2>&1; then
   "$AAPT2_REAL" version 2>&1 || true
   exit 1
 fi
+HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
+if command -v file >/dev/null 2>&1; then
+  AAPT2_INFO="$(file -L "$AAPT2_REAL" 2>/dev/null || true)"
+  case "$HOST_ARCH" in
+    aarch64|arm64)
+      if printf '%s' "$AAPT2_INFO" | grep -qiE 'x86-64|x86_64|80386'; then
+        echo "[FEHLER] Falsche Architektur für aapt2 auf ARM64: $AAPT2_INFO" >&2
+        exit 1
+      fi
+      ;;
+  esac
+fi
 mkdir -p "$HOME/.nexusrelay_tools"
 AAPT2_WRAPPER="$HOME/.nexusrelay_tools/aapt2_termux_wrapper.sh"
 cat <<AAPT_WRAP_EOF > "$AAPT2_WRAPPER"
-#!/data/data/com.termux/files/usr/bin/sh
+#!${SH_BIN}
 export LD_LIBRARY_PATH="$PREFIX_DIR/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 exec "$AAPT2_REAL" "\$@"
 AAPT_WRAP_EOF
 chmod +x "$AAPT2_WRAPPER"
 "$AAPT2_WRAPPER" version
+if command -v timeout >/dev/null 2>&1; then
+  printf 'quit\n' | timeout 4 "$AAPT2_WRAPPER" daemon >/dev/null 2>&1 || true
+fi
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
 
 # 2. Shared-Storage (/sdcard, /storage, ~/storage/downloads) umgehen, da FUSE File-Locks & chmod blockiert
@@ -278,21 +321,35 @@ if [ "${#REQUIRED_SDK_PKGS[@]}" -gt 0 ]; then
   "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "${REQUIRED_SDK_PKGS[@]}"
 fi
 
+# Speicherplatz-Vorprüfung (Android df Zeilenumbruch-sicher)
+FREE_MB="$(df -k "$PWD" 2>/dev/null | awk 'END {if ($4 ~ /^[0-9]+$/) print int($4/1024); else print 0}' || echo 0)"
+if [ "$FREE_MB" -gt 0 ] && [ "$FREE_MB" -lt 2048 ]; then
+  echo "[WARN] Wenig freier Speicherplatz (${FREE_MB} MB). Für Android SDK + Gradle werden >= 2048 MB empfohlen."
+fi
+
+# Defensives CRLF-Bereinigen & Preflight-Prüfung (.env darf keine leeren unkommentierten KEY= Zeilen haben)
+for lf_file in gradlew compile_android_termux.sh termux_bootstrap_github_build.sh .env .env.example; do
+  if [ -f "$lf_file" ] && grep -q $'\r' "$lf_file" 2>/dev/null; then
+    tr -d '\r' < "$lf_file" > "${lf_file}.tmp_lf" && mv "${lf_file}.tmp_lf" "$lf_file"
+  fi
+done
+
 # 4. Exakte Gradle-Version (9.3.1 für AGP 9.1.1) bereitstellen
 GRADLE_VERSION_REQ="9.3.1"
-GRADLE_CMD=""
+GRADLE_RUNNER=()
 
-if [ -x "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
-  GRADLE_CMD="./gradlew"
+if [ -f "./gradlew" ] && [ -s "gradle/wrapper/gradle-wrapper.jar" ]; then
+  chmod +x ./gradlew || true
+  GRADLE_RUNNER=("$SH_BIN" "./gradlew")
 elif command -v gradle >/dev/null 2>&1; then
   SYS_GRADLE_VER="$(gradle --version 2>/dev/null | awk '/^Gradle /{print $2; exit}' || true)"
   SYS_MAJOR="${SYS_GRADLE_VER%%.*}"
   if [ -n "$SYS_MAJOR" ] && [ "$SYS_MAJOR" -ge 9 ] 2>/dev/null; then
-    GRADLE_CMD="gradle"
+    GRADLE_RUNNER=("gradle")
   fi
 fi
 
-if [ -z "$GRADLE_CMD" ]; then
+if [ "${#GRADLE_RUNNER[@]}" -eq 0 ]; then
   GRADLE_DIR="$HOME/.nexusrelay_tools/gradle-$GRADLE_VERSION_REQ"
   if [ ! -x "$GRADLE_DIR/bin/gradle" ]; then
     echo "Lade Gradle $GRADLE_VERSION_REQ nach $GRADLE_DIR ..."
@@ -303,7 +360,12 @@ if [ -z "$GRADLE_CMD" ]; then
     rm -f "$TMP_GZIP"
     chmod +x "$GRADLE_DIR/bin/gradle"
   fi
-  GRADLE_CMD="$GRADLE_DIR/bin/gradle"
+  GRADLE_RUNNER=("$GRADLE_DIR/bin/gradle")
+fi
+
+# Verwaiste Gradle-Lockfiles nur entfernen, wenn kein aktiver Gradle-Prozess läuft
+if ! pgrep -f 'GradleDaemon|GradleWrapperMain' >/dev/null 2>&1; then
+  find .gradle "$HOME/.gradle/caches" -maxdepth 4 -name '*.lock' -type f -delete 2>/dev/null || true
 fi
 
 # 5. Projekt-Konfiguration (local.properties & .env)
@@ -314,19 +376,37 @@ if [ ! -f ".env" ] && [ -f ".env.example" ]; then
   cp .env.example .env
   echo ".env aus .env.example initialisiert."
 fi
+for envfile in .env.example .env; do
+  if [ -f "$envfile" ] && grep -qE '^[A-Za-z_][A-Za-z0-9_]*=[[:space:]]*$' "$envfile"; then
+    echo "[FEHLER] Leere unkommentierte Variable (KEY=) in $envfile erkannt – bricht Secrets-BuildConfig!" >&2
+    exit 1
+  fi
+done
 
-# 6. Debug-Keystore für APK-Signatur (signingConfigs.debugConfig)
-if [ ! -f "debug.keystore" ]; then
-  echo "Erstelle debug.keystore für die APK-Signierung..."
-  keytool -genkeypair -v \
-    -keystore debug.keystore \
-    -storepass android \
-    -alias androiddebugkey \
-    -keypass android \
-    -keyalg RSA \
-    -keysize 2048 \
-    -validity 10000 \
-    -dname "CN=Android Debug,O=Android,C=US"
+# 6. Debug-Keystore für APK-Signatur (debug.keystore.base64 -> keytool)
+if [ ! -s "debug.keystore" ]; then
+  if [ -s "debug.keystore.base64" ] && command -v base64 >/dev/null 2>&1; then
+    tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+    chmod 600 debug.keystore
+    echo "debug.keystore aus debug.keystore.base64 wiederhergestellt (signaturkompatibel mit CI)."
+  else
+    echo "Erstelle debug.keystore für die APK-Signierung..."
+    keytool -genkeypair -v \
+      -keystore debug.keystore \
+      -storepass android \
+      -alias androiddebugkey \
+      -keypass android \
+      -keyalg RSA \
+      -keysize 2048 \
+      -validity 10000 \
+      -dname "CN=Android Debug,O=Android,C=US"
+    chmod 600 debug.keystore
+  fi
+fi
+
+if [ "$PREFLIGHT_ONLY" -eq 1 ]; then
+  echo "[OK] Termux Compile- & Install-Preflight bestanden (Java $JAVA_MAJOR, SDK 36.1, aapt2, ${GRADLE_RUNNER[*]})."
+  exit 0
 fi
 
 # 7. Natives Termux-aapt2 einbinden (verhindert x86_64 Exec-Format-Error auf ARM64)
@@ -368,13 +448,24 @@ GRADLE_FLAGS+=(
 )
 
 # 8. Kompilierung starten
-echo "Starte Gradle-Build ($GRADLE_CMD ${GRADLE_FLAGS[*]})..."
-"$GRADLE_CMD" "${GRADLE_FLAGS[@]}"
+echo "Starte Gradle-Build (${GRADLE_RUNNER[*]} ${GRADLE_FLAGS[*]})..."
+"${GRADLE_RUNNER[@]}" "${GRADLE_FLAGS[@]}"
 
 APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
 if [ ! -s "$APK_PATH" ]; then
   echo "[FEHLER] Build beendet, aber APK nicht gefunden unter: $APK_PATH" >&2
   exit 1
+fi
+
+# APK-Signaturprüfung (Android 11+ erfordert gültige v2/v3 Signatur)
+APKSIGNER_BIN="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+if [ -x "$APKSIGNER_BIN" ]; then
+  "$APKSIGNER_BIN" verify --print-certs "$APK_PATH" || {
+    echo "[FEHLER] APK-Signatur ungültig – Installation auf Android würde blockiert." >&2
+    exit 1
+  }
+else
+  keytool -printcert -jarfile "$APK_PATH" >/dev/null 2>&1 || true
 fi
 
 APK_SIZE="$(du -h "$APK_PATH" | cut -f1)"
@@ -392,9 +483,15 @@ if [ "$USE_NATIVE_MIRROR" -eq 1 ]; then
   fi
 fi
 
-if [ "${NEXUS_NO_APK_COPY:-0}" -ne 1 ] && [ -d "$HOME/storage/downloads" ]; then
-  if cp "$APK_PATH" "$HOME/storage/downloads/NexusRelay-debug.apk" 2>/dev/null; then
-    echo "Kopie im Download-Ordner: $HOME/storage/downloads/NexusRelay-debug.apk"
+if [ "${NEXUS_NO_APK_COPY:-0}" -ne 1 ]; then
+  if [ ! -d "$HOME/storage/downloads" ] && [ -t 0 ] && command -v termux-setup-storage >/dev/null 2>&1; then
+    termux-setup-storage || true
+    sleep 1
+  fi
+  if [ -d "$HOME/storage/downloads" ]; then
+    if cp "$APK_PATH" "$HOME/storage/downloads/NexusRelay-debug.apk" 2>/dev/null; then
+      echo "Kopie im Download-Ordner: $HOME/storage/downloads/NexusRelay-debug.apk"
+    fi
   fi
 fi
 FINAL_APK_HINT="$ORIG_DIR/NexusRelay-debug.apk"
@@ -406,12 +503,36 @@ fi
 if [ "${NEXUS_NO_INSTALL:-0}" -ne 1 ]; then
   if command -v adb >/dev/null 2>&1 && adb get-state 2>/dev/null | grep -q '^device$'; then
     echo "Installiere APK automatisch über adb..."
-    adb install -r "$APK_PATH" || true
+    ADB_OUT="$(adb install -r "$APK_PATH" 2>&1 || true)"
+    printf '%s\n' "$ADB_OUT"
+    if printf '%s' "$ADB_OUT" | grep -qE 'INSTALL_FAILED_UPDATE_INCOMPATIBLE|INSTALL_FAILED_VERSION_DOWNGRADE'; then
+      echo "[WARN] Signatur-Konflikt mit bereits installiertem $APP_ID erkannt!"
+      if [ "$REINSTALL_CLEAN" -eq 1 ]; then
+        echo "Deinstalliere alte Version und installiere neu (--reinstall-clean)..."
+        adb uninstall "$APP_ID" || true
+        adb install "$APK_PATH"
+      elif [ -t 0 ]; then
+        read -r -p "Altes $APP_ID deinstallieren und sauber neu installieren? [J/n]: " UNINST_ANS
+        UNINST_ANS="${UNINST_ANS:-j}"
+        case "$UNINST_ANS" in
+          j|J|y|Y|yes|YES)
+            adb uninstall "$APP_ID" || true
+            adb install "$APK_PATH"
+            ;;
+        esac
+      fi
+    fi
   elif command -v termux-open >/dev/null 2>&1; then
     echo "Starte Android-Paketinstallation über termux-open..."
-    termux-open "$FINAL_APK_HINT" || true
+    if ! termux-open --content-type application/vnd.android.package-archive "$FINAL_APK_HINT" 2>/dev/null; then
+      termux-open "$FINAL_APK_HINT" || true
+    fi
   fi
 fi
 
-echo "Installieren über Dateimanager oder: termux-open \"$FINAL_APK_HINT\""
+echo "Installieren über Dateimanager oder: termux-open --content-type application/vnd.android.package-archive \"$FINAL_APK_HINT\""
+echo "Falls 'App nicht installiert' erscheint:"
+echo "  1) Android Einstellungen -> Apps -> Termux -> Unbekannte Apps installieren = AN"
+echo "  2) Bei Signaturkonflikt zuerst bestehende NexusRelay-App deinstallieren"
+echo "  3) Alternativ im Android-Dateimanager unter Downloads 'NexusRelay-debug.apk' antippen"
 echo "================================================="
