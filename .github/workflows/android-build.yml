@@ -23,9 +23,9 @@ permissions:
   contents: read
 
 env:
-  JAVA_VERSION: "17"
+  JAVA_VERSION: "21"
   GRADLE_FALLBACK_VERSION: "9.3.1"
-  COMPILE_SDK_API: "36"
+  COMPILE_SDK_API: "36.1"
   BUILD_TOOLS_VER: "36.0.0"
 
 jobs:
@@ -38,7 +38,7 @@ jobs:
       - name: Repository auschecken
         uses: actions/checkout@v4
 
-      - name: JDK 17 (Temurin) einrichten
+      - name: JDK 21 (Temurin) einrichten
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -47,7 +47,24 @@ jobs:
       - name: Android SDK prüfen & Komponenten installieren
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+          packages: "platform-tools platforms;android-36 platforms;android-36.1 build-tools;36.0.0"
+
+      - name: Android SDK Platform 36.1 sicherstellen
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_DIR" ]; then
+            echo "[FEHLER] ANDROID_HOME / ANDROID_SDK_ROOT ist nicht gesetzt." >&2
+            exit 1
+          fi
+          if [ ! -d "$SDK_DIR/platforms/android-${COMPILE_SDK_API}" ]; then
+            echo "Installiere fehlendes platforms;android-${COMPILE_SDK_API}..."
+            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+            sdkmanager "platforms;android-${COMPILE_SDK_API}" "build-tools;${BUILD_TOOLS_VER}"
+          fi
+          echo "Installierte Platforms:" && ls -1 "$SDK_DIR/platforms"
+          echo "Installierte Build-Tools:" && ls -1 "$SDK_DIR/build-tools"
 
       - name: Gradle & Cache einrichten
         uses: gradle/actions/setup-gradle@v4
