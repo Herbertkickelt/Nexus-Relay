@@ -15,8 +15,8 @@ object WebProfileHelper {
         runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) }.getOrDefault(false)
 
     fun applyProfile(webView: WebView, profileName: String): Boolean {
-        if (!isMultiProfileSupported()) return false
         return runCatching {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return@runCatching false
             val store = ProfileStore.getInstance()
             store.getOrCreateProfile(profileName)
             WebViewCompat.setProfile(webView, profileName)
@@ -25,8 +25,8 @@ object WebProfileHelper {
     }
 
     fun deleteProfileIfSupported(profileName: String) {
-        if (!isMultiProfileSupported()) return
         runCatching {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return@runCatching
             ProfileStore.getInstance().deleteProfile(profileName)
         }
     }

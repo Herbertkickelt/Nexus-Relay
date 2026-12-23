@@ -4,7 +4,6 @@
     <string name="nav_catalog">Katalog</string>
     <string name="nav_web_control">Web-Steuerung</string>
     <string name="nav_vault">Tresor</string>
-    <string name="cd_download_files">Alle Dateien zum Download anzeigen</string>
     <string name="cd_new_chat">Neuer Chat</string>
     <string name="cd_send_message">Nachricht senden</string>
     <string name="cd_stop_stream">Stream stoppen</string>

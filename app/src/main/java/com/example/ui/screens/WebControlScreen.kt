@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
-import android.os.Build
 import android.os.Message
 import android.view.View
 import android.view.ViewGroup
@@ -151,7 +150,7 @@ fun WebControlScreen(
         }
     }
 
-    val jsBridge = remember(viewModel) {
+    val jsBridge: NexusJsBridge = remember(viewModel) {
         NexusJsBridge(
             isOriginAllowed = viewModel::isBridgeCallAllowed,
             onReplyObservedCallback = viewModel::onAutoReplyObserved,
@@ -256,10 +255,9 @@ fun WebControlScreen(
         }
         view.settings.cacheMode = if (isCurrentIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
         if (jsOn) {
-            view.removeJavascriptInterface("NexusBridge")
-            view.addJavascriptInterface(jsBridge, "NexusBridge")
+            NexusJsBridge.attach(view, jsBridge)
         } else {
-            view.removeJavascriptInterface("NexusBridge")
+            NexusJsBridge.detach(view)
         }
         WebProfileHelper.configureCookiePolicy(
             webView = view,
@@ -693,9 +691,7 @@ fun WebControlScreen(
                                         error: WebResourceError?
                                     ) {
                                         if (request?.isForMainFrame == true) {
-                                            val desc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                                                error?.description?.toString()
-                                            } else null
+                                            val desc = error?.description?.toString()
                                             scope.launch {
                                                 snackbarHostState.showSnackbar(
                                                     "Seite konnte nicht geladen werden: ${desc ?: "Verbindungsfehler"}"
@@ -1134,14 +1130,16 @@ fun WebControlScreen(
         )
     }
 
-    if (showSelectorDialog && activeProfile != null) {
-        WebProfileConfigDialog(
-            profile = activeProfile!!,
-            onRunDomInspector = runDomInspector,
-            onPickElement = viewModel::startElementPicker,
-            onSave = viewModel::updateActiveProfileConfig,
-            onDismiss = { showSelectorDialog = false }
-        )
+    if (showSelectorDialog) {
+        activeProfile?.let { profile ->
+            WebProfileConfigDialog(
+                profile = profile,
+                onRunDomInspector = runDomInspector,
+                onPickElement = viewModel::startElementPicker,
+                onSave = viewModel::updateActiveProfileConfig,
+                onDismiss = { showSelectorDialog = false }
+            )
+        }
     }
 
     popupWebView?.let { childView ->

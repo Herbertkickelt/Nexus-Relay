@@ -524,7 +524,7 @@ fun HeadlessWebViewHost(
     val context = LocalContext.current
     var rendererGeneration by remember { mutableIntStateOf(0) }
 
-    val jsBridge = remember(coordinator) {
+    val jsBridge: NexusJsBridge = remember(coordinator) {
         NexusJsBridge(
             isOriginAllowed = coordinator::isBridgeCallAllowed,
             onReplyObservedCallback = {},
@@ -589,10 +589,9 @@ fun HeadlessWebViewHost(
             view.settings.userAgentString = targetUa
         }
         if (javaScriptEnabled) {
-            view.removeJavascriptInterface("NexusBridge")
-            view.addJavascriptInterface(jsBridge, "NexusBridge")
+            NexusJsBridge.attach(view, jsBridge)
         } else {
-            view.removeJavascriptInterface("NexusBridge")
+            NexusJsBridge.detach(view)
         }
         WebProfileHelper.configureCookiePolicy(
             webView = view,

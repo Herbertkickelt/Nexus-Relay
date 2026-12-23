@@ -61,4 +61,17 @@ class NexusJsBridge(
             mainHandler.post { onTurnEventCallback(raw) }
         }
     }
+
+    companion object {
+        const val INTERFACE_NAME = "NexusBridge"
+
+        fun attach(view: android.webkit.WebView, bridge: NexusJsBridge) {
+            view.removeJavascriptInterface(INTERFACE_NAME)
+            view.addJavascriptInterface(bridge, INTERFACE_NAME)
+        }
+
+        fun detach(view: android.webkit.WebView) {
+            view.removeJavascriptInterface(INTERFACE_NAME)
+        }
+    }
 }
