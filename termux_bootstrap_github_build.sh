@@ -2,17 +2,23 @@
 set -euo pipefail
 
 # ==============================================================================
-# NexusRelay – Termux Hardware Scanner, Auto-Installer, GitHub Clone & APK Build
+# NexusRelay – Vollautomatisches Termux Hardware/Software-Scan, GitHub-Sync & APK-Build Skript
 # ==============================================================================
 
 DEFAULT_GITHUB_REPO=''
 DEFAULT_GITHUB_TOKEN=''
 
 REPO_INPUT=""
+TOKEN_INPUT=""
 BRANCH="main"
 TARGET_DIR="$HOME/Nexus-Relay"
+CONFIG_DIR="$HOME/.config/nexusrelay"
+CONFIG_FILE="$CONFIG_DIR/github.env"
 NO_APK_COPY=0
+NO_INSTALL=0
 SKIP_BUILD=0
+BUILD_RELEASE=0
+SYNC_SECRETS=0
 ASKPASS_SCRIPT=""
 
 cleanup_askpass() {
@@ -29,11 +35,15 @@ Usage:
   bash termux_bootstrap_github_build.sh [OPTIONS]
 
 Options:
-  --repo <owner/repo|url>  GitHub repository (e.g. yourname/Nexus-Relay or https URL)
+  --repo <owner/repo|url>  GitHub repository (auto-detected if omitted)
+  --token <pat>            GitHub token for private repos (optional)
   --branch <name>          Git branch to clone/pull (default: main)
   --dir <path>             Native Termux target folder (default: ~/Nexus-Relay)
-  --skip-build             Only scan hardware, install dependencies, and clone/update repo
+  --release                Also compile release APK/AAB if upload keystore + passwords exist
+  --sync-secrets           Push keystore secrets to GitHub Actions via gh CLI
+  --skip-build             Only scan hardware, install dependencies, and sync repo
   --no-apk-copy            Do not copy built APK to ~/storage/downloads
+  --no-install             Do not automatically open/install the built APK
   -h, --help               Show this help message
 HELP_EOF
 }
@@ -45,6 +55,11 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -gt 0 ] && [ -n "$1" ] || { echo "[ERROR] --repo requires a value." >&2; exit 1; }
       REPO_INPUT="$1"
       ;;
+    --token)
+      shift
+      [ "$#" -gt 0 ] && [ -n "$1" ] || { echo "[ERROR] --token requires a value." >&2; exit 1; }
+      TOKEN_INPUT="$1"
+      ;;
     --branch)
       shift
       [ "$#" -gt 0 ] && [ -n "$1" ] || { echo "[ERROR] --branch requires a value." >&2; exit 1; }
@@ -55,8 +70,11 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -gt 0 ] && [ -n "$1" ] || { echo "[ERROR] --dir requires a path." >&2; exit 1; }
       TARGET_DIR="$1"
       ;;
+    --release) BUILD_RELEASE=1 ;;
+    --sync-secrets) SYNC_SECRETS=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
     --no-apk-copy) NO_APK_COPY=1 ;;
+    --no-install) NO_INSTALL=1 ;;
     -h|--help)
       print_help
       exit 0
@@ -130,7 +148,7 @@ if [ "$MEM_MB" -gt 0 ] && [ "$MEM_MB" -lt 3500 ]; then
   echo "[WARN] Low RAM (${MEM_MB} MB). Close other apps to avoid Android killing the build (Signal 9)."
 fi
 if [ "$ANDROID_SDK" != "unknown" ] && [ "$ANDROID_SDK" -ge 31 ] 2>/dev/null; then
-  echo "[INFO] Android 12+: If Termux is killed during compile, disable Phantom Process Killer or use smaller heap."
+  echo "[INFO] Android 12+: Keep Termux foregrounded during build to avoid Phantom Process Killer."
 fi
 case "$ARCH" in
   aarch64|arm64|x86_64|amd64) ;;
@@ -283,10 +301,23 @@ if ! resolve_java_env; then
 fi
 echo "[OK] JAVA_HOME=$JAVA_HOME"
 
-# Optional adb (android-tools) for crash log diagnostics
+# Optional tools: adb (android-tools) + GitHub CLI (gh)
 if ! command -v adb >/dev/null 2>&1; then
-  echo "  [OPTIONAL] Installing android-tools (adb for crash logs)..."
+  echo "  [OPTIONAL] Installing android-tools..."
   install_termux_packages android-tools || echo "[WARN] Optional android-tools skipped."
+fi
+if [ "$SYNC_SECRETS" -eq 1 ] && ! command -v gh >/dev/null 2>&1; then
+  echo "  [OPTIONAL] Installing GitHub CLI (gh) for secret sync..."
+  install_termux_packages gh || echo "[WARN] Optional gh CLI skipped."
+fi
+
+# Ensure Termux shared Downloads directory exists if storage permission was granted or interactive
+if [ "$NO_APK_COPY" -ne 1 ] && [ ! -d "$HOME/storage/downloads" ] && command -v termux-setup-storage >/dev/null 2>&1; then
+  if [ -t 0 ]; then
+    echo "[INFO] Setting up Termux storage link (grant permission if Android prompts)..."
+    termux-setup-storage || true
+    sleep 1
+  fi
 fi
 
 download_file() {
@@ -340,13 +371,13 @@ fi
 
 echo ""
 echo "============================================================"
-echo " 4/5 Download / Update GitHub Repository"
+echo " 4/5 Auto-Detect & Download GitHub Repository"
 echo "============================================================"
 
 read_dotenv_var() {
   local key="$1"
   local file
-  for file in "$PWD/.env" "$TARGET_DIR/.env"; do
+  for file in "$PWD/.env" "$TARGET_DIR/.env" "$CONFIG_FILE" "$HOME/.env"; do
     if [ -r "$file" ]; then
       local val
       val="$(grep -E "^${key}=" "$file" | tail -n 1 | cut -d'=' -f2- | tr -d '\r' || true)"
@@ -365,9 +396,12 @@ read_dotenv_var() {
   return 1
 }
 
-EFFECTIVE_TOKEN="${GITHUB_TOKEN:-$(read_dotenv_var GITHUB_TOKEN || true)}"
+EFFECTIVE_TOKEN="${TOKEN_INPUT:-${GITHUB_TOKEN:-$(read_dotenv_var GITHUB_TOKEN || true)}}"
 if [ -z "$EFFECTIVE_TOKEN" ] && [ -n "$DEFAULT_GITHUB_TOKEN" ]; then
   EFFECTIVE_TOKEN="$DEFAULT_GITHUB_TOKEN"
+fi
+if [ -z "$EFFECTIVE_TOKEN" ] && command -v gh >/dev/null 2>&1; then
+  EFFECTIVE_TOKEN="$(gh auth token 2>/dev/null || true)"
 fi
 
 if [ -z "$REPO_INPUT" ]; then
@@ -379,6 +413,15 @@ fi
 if [ -z "$REPO_INPUT" ] && [ -d "$TARGET_DIR/.git" ]; then
   REPO_INPUT="$(git -C "$TARGET_DIR" remote get-url origin 2>/dev/null || true)"
 fi
+if [ -z "$REPO_INPUT" ] && [ -d "$PWD/.git" ]; then
+  REPO_INPUT="$(git -C "$PWD" remote get-url origin 2>/dev/null || true)"
+fi
+if [ -z "$REPO_INPUT" ] && command -v gh >/dev/null 2>&1; then
+  REPO_INPUT="$(gh repo list --limit 30 --json nameWithOwner -q '.[].nameWithOwner' 2>/dev/null | grep -iE 'nexus[-_]?relay' | head -n 1 || true)"
+fi
+if [ -z "$REPO_INPUT" ] && [ -n "$EFFECTIVE_TOKEN" ] && command -v curl >/dev/null 2>&1; then
+  REPO_INPUT="$(curl -fsSL -H "Authorization: Bearer $EFFECTIVE_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/user/repos?per_page=100&sort=updated" 2>/dev/null | grep -oE '"full_name"[[:space:]]*:[[:space:]]*"[^"]+"' | cut -d'"' -f4 | grep -iE 'nexus[-_]?relay' | head -n 1 || true)"
+fi
 
 if [ -z "$REPO_INPUT" ]; then
   if [ -t 0 ]; then
@@ -387,7 +430,7 @@ if [ -z "$REPO_INPUT" ]; then
 fi
 
 if [ -z "$REPO_INPUT" ]; then
-  echo "[ERROR] No GitHub repository provided. Configure GITHUB_REPO in AI Studio Secrets or pass --repo <owner/Nexus-Relay>." >&2
+  echo "[ERROR] No GitHub repository found automatically. Pass --repo <owner/Nexus-Relay> or set GITHUB_REPO in AI Studio Secrets." >&2
   exit 1
 fi
 
@@ -395,6 +438,10 @@ case "$REPO_INPUT" in
   https://github.com/*)
     REPO_URL="${REPO_INPUT%.git}.git"
     REPO_SLUG="$(echo "$REPO_INPUT" | sed -E 's#^https://github\.com/([^/]+/[^/]+?)(\.git)?/?$#\1#')"
+    ;;
+  git@github.com:*)
+    REPO_SLUG="$(echo "$REPO_INPUT" | sed -E 's#^git@github\.com:([^/]+/[^/]+?)(\.git)?$#\1#')"
+    REPO_URL="https://github.com/${REPO_SLUG}.git"
     ;;
   http://*|file://*|javascript:*)
     echo "[ERROR] Unsafe repository URL scheme. Use https://github.com/<owner>/<repo> or <owner>/<repo>." >&2
@@ -410,7 +457,13 @@ case "$REPO_INPUT" in
     ;;
 esac
 
-echo "Repository : $REPO_URL (branch: $BRANCH)"
+# Cache detected repository slug locally so future runs need zero prompts
+mkdir -p "$CONFIG_DIR"
+chmod 700 "$CONFIG_DIR"
+printf 'GITHUB_REPO=%s\n' "$REPO_SLUG" > "$CONFIG_FILE"
+chmod 600 "$CONFIG_FILE"
+
+echo "Repository : $REPO_SLUG (branch: $BRANCH)"
 echo "Target Dir : $TARGET_DIR"
 
 if [ -n "$EFFECTIVE_TOKEN" ]; then
@@ -426,7 +479,7 @@ ASKPASS_EOF
   export GIT_ASKPASS="$ASKPASS_SCRIPT"
   export GIT_TERMINAL_PROMPT=0
   export NEXUS_GH_TOKEN_ENV="$EFFECTIVE_TOKEN"
-  echo "[INFO] Using configured GitHub token via temporary GIT_ASKPASS."
+  echo "[INFO] Using authenticated GitHub access via temporary GIT_ASKPASS."
 fi
 
 if [ -d "$TARGET_DIR/.git" ]; then
@@ -480,11 +533,16 @@ fi
 
 echo ""
 echo "============================================================"
-echo " 5/5 Configure & Compile APK"
+echo " 5/5 Configure, Sync & Compile APK"
 echo "============================================================"
 
 echo "sdk.dir=$ANDROID_HOME" > local.properties
-[ ! -f ".env" ] && [ -f ".env.example" ] && cp .env.example .env
+if [ ! -f ".env" ] && [ -f ".env.example" ]; then
+  cp .env.example .env
+fi
+if [ -f ".env" ] && grep -q '^GITHUB_REPO=' .env; then
+  sed -i "s|^GITHUB_REPO=.*|GITHUB_REPO=${REPO_SLUG}|" .env
+fi
 
 if [ ! -f "debug.keystore" ]; then
   if [ -f "debug.keystore.base64" ] && [ -s "debug.keystore.base64" ]; then
@@ -503,6 +561,21 @@ if [ ! -f "debug.keystore" ]; then
       -dname "CN=Android Debug,O=Android,C=US"
     chmod 600 debug.keystore
     echo "[OK] Generated fresh debug.keystore"
+  fi
+fi
+
+if [ "$SYNC_SECRETS" -eq 1 ]; then
+  if command -v gh >/dev/null 2>&1; then
+    echo "[INFO] Syncing DEBUG_KEYSTORE_BASE64 secret to GitHub Actions ($REPO_SLUG)..."
+    base64 < debug.keystore | tr -d '\n' | gh secret set DEBUG_KEYSTORE_BASE64 --repo "$REPO_SLUG" || true
+    if [ -f "my-upload-key.jks" ] && [ -n "${STORE_PASSWORD:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+      base64 < my-upload-key.jks | tr -d '\n' | gh secret set KEYSTORE_BASE64 --repo "$REPO_SLUG"
+      printf '%s' "$STORE_PASSWORD" | gh secret set STORE_PASSWORD --repo "$REPO_SLUG"
+      printf '%s' "$KEY_PASSWORD" | gh secret set KEY_PASSWORD --repo "$REPO_SLUG"
+      echo "[OK] Release keystore secrets synced to $REPO_SLUG."
+    fi
+  else
+    echo "[WARN] --sync-secrets requested, but gh CLI is not available/authenticated."
   fi
 fi
 
@@ -533,8 +606,13 @@ if [ -z "$GRADLE_CMD" ]; then
   GRADLE_CMD="$GRADLE_DIR/bin/gradle"
 fi
 
+GRADLE_TASKS=(":app:assembleDebug")
+if [ "$BUILD_RELEASE" -eq 1 ] && [ -f "${KEYSTORE_PATH:-$PWD/my-upload-key.jks}" ] && [ -n "${STORE_PASSWORD:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+  GRADLE_TASKS+=(":app:assembleRelease" ":app:bundleRelease")
+fi
+
 GRADLE_FLAGS=(
-  ":app:assembleDebug"
+  "${GRADLE_TASKS[@]}"
   "--no-daemon"
   "--stacktrace"
   "-Dorg.gradle.jvmargs=-Xmx${SAFE_XMX_MB}m -Dfile.encoding=UTF-8"
@@ -574,8 +652,18 @@ if [ "$NO_APK_COPY" -ne 1 ] && [ -d "$HOME/storage/downloads" ]; then
   fi
 fi
 
+if [ "$NO_INSTALL" -ne 1 ]; then
+  if command -v adb >/dev/null 2>&1 && adb get-state 2>/dev/null | grep -q '^device$'; then
+    echo "[INFO] Installing APK via adb..."
+    adb install -r "$APK_PATH" || true
+  elif command -v termux-open >/dev/null 2>&1; then
+    echo "[INFO] Launching Android APK installer..."
+    termux-open "$FINAL_APK" || true
+  fi
+fi
+
 echo ""
-echo "Install command:"
+echo "Manual install command:"
 echo "  termux-open \"$FINAL_APK\""
 echo "Crash diagnostics (after connecting Wireless Debugging / adb):"
 echo "  adb logcat -d -s AndroidRuntime:E *:F | tail -n 80"

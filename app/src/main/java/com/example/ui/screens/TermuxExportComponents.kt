@@ -458,23 +458,62 @@ fun TermuxExportCard(
                 }
             }
 
-            OutlinedButton(
-                onClick = { saveGitHubBootstrapLauncher.launch(TermuxScriptExporter.FILE_GITHUB_BOOTSTRAP_SCRIPT) },
-                enabled = !isExporting && exportInfo.files.isNotEmpty(),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .minimumInteractiveComponentSize()
-                    .testTag("download_github_bootstrap_button")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    if (configuredRepo != null) {
-                        "Termux GitHub-Build ($configuredRepo)"
-                    } else {
-                        "Termux GitHub-Build (.sh)"
-                    }
-                )
+                OutlinedButton(
+                    onClick = { saveGitHubBootstrapLauncher.launch(TermuxScriptExporter.FILE_GITHUB_BOOTSTRAP_SCRIPT) },
+                    enabled = !isExporting && exportInfo.files.isNotEmpty(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("download_github_bootstrap_button")
+                ) {
+                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (configuredRepo != null) {
+                            "GitHub Auto-Build ($configuredRepo)"
+                        } else {
+                            "GitHub Auto-Build (.sh)"
+                        }
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            isExporting = true
+                            val result = runCatching {
+                                val script = TermuxScriptExporter.buildGitHubBootstrapScript(context)
+                                ClipboardHelper.copyText(
+                                    context = context,
+                                    label = "NexusRelay Termux GitHub Auto-Build",
+                                    text = script,
+                                    isSensitive = false
+                                ).getOrThrow()
+                            }
+                            isExporting = false
+                            result.onSuccess {
+                                snackbarHostState.showSnackbar("Vollautomatisches Termux GitHub-Skript kopiert.")
+                            }.onFailure { err ->
+                                if (err is IllegalArgumentException) {
+                                    snackbarHostState.showSnackbar("Zu groß für Zwischenablage – wird als .sh gespeichert")
+                                    saveGitHubBootstrapLauncher.launch(TermuxScriptExporter.FILE_GITHUB_BOOTSTRAP_SCRIPT)
+                                } else {
+                                    snackbarHostState.showSnackbar("Kopieren fehlgeschlagen: ${err.localizedMessage ?: "Unbekannt"}")
+                                }
+                            }
+                        }
+                    },
+                    enabled = !isExporting && exportInfo.files.isNotEmpty(),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("copy_github_bootstrap_button")
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = "GitHub Auto-Build kopieren", modifier = Modifier.size(18.dp))
+                }
             }
 
             Text(
