@@ -1,0 +1,509 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -euo pipefail
+trap 'echo "[ERROR] Aborted on line $LINENO." >&2' ERR
+
+# ==============================================================================
+# NexusRelay – Termux Hardware Scanner, Auto-Installer, GitHub Clone & APK Build
+# ==============================================================================
+
+REPO_INPUT=""
+BRANCH="main"
+TARGET_DIR="$HOME/Nexus-Relay"
+NO_APK_COPY=0
+SKIP_BUILD=0
+
+print_help() {
+  cat <<'HELP_EOF'
+Usage:
+  bash termux_bootstrap_github_build.sh [OPTIONS]
+
+Options:
+  --repo <owner/repo|url>  GitHub repository (e.g. yourname/Nexus-Relay or https URL)
+  --branch <name>          Git branch to clone/pull (default: main)
+  --dir <path>             Native Termux target folder (default: ~/Nexus-Relay)
+  --skip-build             Only scan hardware, install dependencies, and clone/update repo
+  --no-apk-copy            Do not copy built APK to ~/storage/downloads
+  -h, --help               Show this help message
+HELP_EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repo)
+      shift
+      [ "$#" -gt 0 ] && [ -n "$1" ] || { echo "[ERROR] --repo requires a value." >&2; exit 1; }
+      REPO_INPUT="$1"
+      ;;
+    --branch)
+      shift
+      [ "$#" -gt 0 ] && [ -n "$1" ] || { echo "[ERROR] --branch requires a value." >&2; exit 1; }
+      BRANCH="$1"
+      ;;
+    --dir)
+      shift
+      [ "$#" -gt 0 ] && [ -n "$1" ] || { echo "[ERROR] --dir requires a path." >&2; exit 1; }
+      TARGET_DIR="$1"
+      ;;
+    --skip-build) SKIP_BUILD=1 ;;
+    --no-apk-copy) NO_APK_COPY=1 ;;
+    -h|--help)
+      print_help
+      exit 0
+      ;;
+    *)
+      echo "[ERROR] Unknown option: $1" >&2
+      print_help
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+# Avoid FUSE shared storage paths that break Gradle file locks and chmod
+case "$TARGET_DIR" in
+  /storage/*|/sdcard/*|"$HOME/storage/"*)
+    echo "[WARN] Shared storage ($TARGET_DIR) blocks Gradle locks/chmod."
+    TARGET_DIR="$HOME/Nexus-Relay"
+    echo "[INFO] Switching build directory to: $TARGET_DIR"
+    ;;
+esac
+
+PREFIX_DIR="${PREFIX:-/data/data/com.termux/files/usr}"
+export PATH="$PREFIX_DIR/bin:$PATH"
+export DEBIAN_FRONTEND=noninteractive
+
+echo "============================================================"
+echo " 1/5 Hardware & Environment Scan"
+echo "============================================================"
+ARCH="$(uname -m 2>/dev/null || echo unknown)"
+CPU_ABI="$(getprop ro.product.cpu.abi 2>/dev/null || echo unknown)"
+ANDROID_REL="$(getprop ro.build.version.release 2>/dev/null || echo unknown)"
+ANDROID_SDK="$(getprop ro.build.version.sdk 2>/dev/null || echo unknown)"
+DEV_MAKER="$(getprop ro.product.manufacturer 2>/dev/null || echo unknown)"
+DEV_MODEL="$(getprop ro.product.model 2>/dev/null || echo unknown)"
+CPU_CORES="$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
+
+MEM_MB=0
+MEM_AVAIL_MB=0
+if [ -r /proc/meminfo ]; then
+  MEM_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo || echo 0)"
+  AVAIL_KB="$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo || echo 0)"
+  MEM_MB=$((MEM_KB / 1024))
+  MEM_AVAIL_MB=$((AVAIL_KB / 1024))
+fi
+
+FREE_MB="$(df -Pm "$HOME" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+
+if [ "$MEM_MB" -le 4500 ]; then
+  SAFE_XMX_MB=1536
+elif [ "$MEM_MB" -le 6500 ]; then
+  SAFE_XMX_MB=2048
+elif [ "$MEM_MB" -le 9000 ]; then
+  SAFE_XMX_MB=2560
+else
+  SAFE_XMX_MB=3072
+fi
+
+echo "Device       : $DEV_MAKER $DEV_MODEL"
+echo "Android      : $ANDROID_REL (API $ANDROID_SDK)"
+echo "Arch / ABI   : $ARCH / $CPU_ABI"
+echo "CPU Cores    : $CPU_CORES"
+echo "RAM (Total)  : ${MEM_MB} MB (Available: ${MEM_AVAIL_MB} MB)"
+echo "Free Storage : ${FREE_MB} MB (in $HOME)"
+echo "Gradle Heap  : -Xmx${SAFE_XMX_MB}m"
+
+if [ "$FREE_MB" -gt 0 ] && [ "$FREE_MB" -lt 4096 ]; then
+  echo "[WARN] Less than 4 GB free storage (${FREE_MB} MB). JDK + Android SDK + Gradle need ~3.5-4.5 GB."
+fi
+if [ "$MEM_MB" -gt 0 ] && [ "$MEM_MB" -lt 3500 ]; then
+  echo "[WARN] Low RAM (${MEM_MB} MB). Close other apps to avoid Android killing the build (Signal 9)."
+fi
+if [ "$ANDROID_SDK" != "unknown" ] && [ "$ANDROID_SDK" -ge 31 ] 2>/dev/null; then
+  echo "[INFO] Android 12+: If Termux is killed during compile, disable Phantom Process Killer or use smaller heap."
+fi
+case "$ARCH" in
+  aarch64|arm64|x86_64|amd64) ;;
+  *) echo "[WARN] Architecture '$ARCH' may need manual aapt2/JDK handling." ;;
+esac
+
+echo ""
+echo "============================================================"
+echo " 2/5 Software Scan & Auto-Install"
+echo "============================================================"
+
+install_termux_packages() {
+  local pkgs=("$@")
+  [ "${#pkgs[@]}" -eq 0 ] && return 0
+
+  if ! command -v apt-get >/dev/null 2>&1 && ! command -v pkg >/dev/null 2>&1; then
+    echo "[ERROR] Missing packages (${pkgs[*]}) and no Termux pkg/apt-get found." >&2
+    return 1
+  fi
+
+  local apt_opts=(
+    "-y"
+    "--no-install-recommends"
+    "-o" "Dpkg::Options::=--force-confdef"
+    "-o" "Dpkg::Options::=--force-confold"
+  )
+
+  echo "[INFO] Installing: ${pkgs[*]}"
+  if command -v apt-get >/dev/null 2>&1 && apt-get install "${apt_opts[@]}" "${pkgs[@]}" >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v pkg >/dev/null 2>&1 && pkg update -y && pkg install -y "${pkgs[@]}"; then
+    return 0
+  fi
+
+  echo "[WARN] Default Termux mirror failed. Trying fallback mirrors..."
+  local sources_file="$PREFIX_DIR/etc/apt/sources.list"
+  if [ -f "$sources_file" ] && [ ! -f "${sources_file}.nexus_bak" ]; then
+    cp "$sources_file" "${sources_file}.nexus_bak" || true
+  fi
+
+  local candidates=(
+    "https://packages-cf.termux.dev/apt/termux-main"
+    "https://packages.termux.dev/apt/termux-main"
+    "https://mirror.fcix.net/termux/termux-main"
+    "https://grimler.se/termux/termux-main"
+    "https://ftp.fau.de/termux/apt/termux-main"
+    "https://plug-mirror.rcac.purdue.edu/termux/termux-main"
+  )
+  if [ -d "$PREFIX_DIR/etc/termux/mirrors" ]; then
+    while IFS= read -r murl; do
+      [ -n "$murl" ] || continue
+      case "$murl" in *textcord*) continue ;; esac
+      candidates+=("$murl")
+    done < <(grep -rhoE "^MAIN=['\"]?https?://[^'\"[:space:]]+" "$PREFIX_DIR/etc/termux/mirrors" 2>/dev/null | sed "s/^MAIN=['\"]\\?//" | head -n 10 || true)
+  fi
+
+  local mirror
+  for mirror in "${candidates[@]}"; do
+    echo "[INFO] Testing mirror: $mirror"
+    mkdir -p "$(dirname "$sources_file")"
+    printf 'deb %s stable main\n' "$mirror" > "$sources_file"
+    if apt-get update -o Dir::Etc::sourceparts=/dev/null -o Acquire::Retries=2 -y \
+      && apt-get install "${apt_opts[@]}" -o Dir::Etc::sourceparts=/dev/null "${pkgs[@]}"; then
+      echo "[OK] Installed via $mirror"
+      return 0
+    fi
+    sleep 1
+  done
+
+  echo "[ERROR] Failed to install packages: ${pkgs[*]}" >&2
+  return 1
+}
+
+resolve_java_env() {
+  local d
+  for d in \
+    "${JAVA_HOME:-}" \
+    "$PREFIX_DIR/lib/jvm/java-21-openjdk" \
+    "$PREFIX_DIR/lib/jvm/java-17-openjdk" \
+    "$PREFIX_DIR/opt/openjdk-21" \
+    "$PREFIX_DIR/opt/openjdk-17" \
+    "$PREFIX_DIR/opt/openjdk" \
+    "$PREFIX_DIR"/lib/jvm/* \
+    /usr/lib/jvm/*; do
+    if [ -n "$d" ] && [ -x "$d/bin/java" ]; then
+      export JAVA_HOME="$d"
+      export PATH="$JAVA_HOME/bin:$PATH"
+      return 0
+    fi
+  done
+  local java_bin
+  java_bin="$(command -v java 2>/dev/null || true)"
+  if [ -n "$java_bin" ]; then
+    local resolved home_dir
+    resolved="$(readlink -f "$java_bin" 2>/dev/null || echo "$java_bin")"
+    home_dir="$(dirname "$(dirname "$resolved")")"
+    if [ -x "$home_dir/bin/java" ]; then
+      export JAVA_HOME="$home_dir"
+      export PATH="$JAVA_HOME/bin:$PATH"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+MISSING_PKGS=()
+check_cmd_pkg() {
+  local cmd="$1"
+  local pkg="$2"
+  if command -v "$cmd" >/dev/null 2>&1; then
+    echo "  [OK] $cmd ($(command -v "$cmd"))"
+  else
+    echo "  [MISSING] $cmd -> will install $pkg"
+    MISSING_PKGS+=("$pkg")
+  fi
+}
+
+check_cmd_pkg git git
+check_cmd_pkg curl curl
+check_cmd_pkg wget wget
+check_cmd_pkg unzip unzip
+check_cmd_pkg tar tar
+check_cmd_pkg gzip gzip
+check_cmd_pkg base64 coreutils
+check_cmd_pkg find findutils
+check_cmd_pkg aapt2 aapt2
+
+resolve_java_env || true
+JAVA_NEEDED=0
+if ! command -v java >/dev/null 2>&1 || ! command -v keytool >/dev/null 2>&1; then
+  echo "  [MISSING] java/keytool -> will install openjdk-21 (fallback: openjdk-17)"
+  JAVA_NEEDED=1
+else
+  echo "  [OK] java ($(java -version 2>&1 | head -n 1))"
+fi
+
+if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+  install_termux_packages "${MISSING_PKGS[@]}"
+fi
+
+if [ "$JAVA_NEEDED" -eq 1 ]; then
+  install_termux_packages openjdk-21 || install_termux_packages openjdk-17
+  resolve_java_env || true
+fi
+
+if ! resolve_java_env; then
+  echo "[ERROR] Java JDK 17/21 could not be activated." >&2
+  exit 1
+fi
+echo "[OK] JAVA_HOME=$JAVA_HOME"
+
+# Optional adb (android-tools) for crash log diagnostics
+if ! command -v adb >/dev/null 2>&1; then
+  echo "  [OPTIONAL] Installing android-tools (adb for crash logs)..."
+  install_termux_packages android-tools || echo "[WARN] Optional android-tools skipped."
+fi
+
+download_file() {
+  local url="$1"
+  local dest="$2"
+  if command -v curl >/dev/null 2>&1 && curl -fsSL --retry 3 --connect-timeout 20 -o "$dest" "$url"; then
+    return 0
+  fi
+  if command -v wget >/dev/null 2>&1 && wget -q --tries=3 --timeout=30 -O "$dest" "$url"; then
+    return 0
+  fi
+  echo "[ERROR] Download failed: $url" >&2
+  return 1
+}
+
+echo ""
+echo "============================================================"
+echo " 3/5 Android SDK Scan & Auto-Install"
+echo "============================================================"
+export ANDROID_HOME="${ANDROID_HOME:-$HOME/android-sdk}"
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools"
+
+SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+if [ ! -x "$SDKMANAGER" ]; then
+  echo "[INFO] Downloading Android Command-Line Tools..."
+  mkdir -p "$ANDROID_HOME/cmdline-tools"
+  TMP_ZIP="$(mktemp -t cmdlinetools_XXXXXX.zip)"
+  download_file "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" "$TMP_ZIP"
+  TMP_EXTRACT="$(mktemp -d)"
+  unzip -q "$TMP_ZIP" -d "$TMP_EXTRACT"
+  rm -rf "$ANDROID_HOME/cmdline-tools/latest"
+  mv "$TMP_EXTRACT/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+  rm -rf "$TMP_ZIP" "$TMP_EXTRACT"
+fi
+
+yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+
+REQUIRED_SDK=()
+[ -d "$ANDROID_HOME/platform-tools" ] || REQUIRED_SDK+=("platform-tools")
+[ -d "$ANDROID_HOME/platforms/android-36" ] || REQUIRED_SDK+=("platforms;android-36")
+[ -d "$ANDROID_HOME/platforms/android-36.1" ] || REQUIRED_SDK+=("platforms;android-36.1")
+[ -d "$ANDROID_HOME/build-tools/36.0.0" ] || REQUIRED_SDK+=("build-tools;36.0.0")
+
+if [ "${#REQUIRED_SDK[@]}" -gt 0 ]; then
+  echo "[INFO] Installing Android SDK packages: ${REQUIRED_SDK[*]}"
+  "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "${REQUIRED_SDK[@]}"
+else
+  echo "[OK] Required Android SDK components already installed."
+fi
+
+echo ""
+echo "============================================================"
+echo " 4/5 Download / Update GitHub Repository"
+echo "============================================================"
+
+if [ -z "$REPO_INPUT" ] && [ -d "$TARGET_DIR/.git" ]; then
+  REPO_INPUT="$(git -C "$TARGET_DIR" remote get-url origin 2>/dev/null || true)"
+fi
+
+if [ -z "$REPO_INPUT" ]; then
+  if [ -t 0 ]; then
+    read -r -p "Enter GitHub repo (e.g. yourusername/Nexus-Relay or full HTTPS URL): " REPO_INPUT
+  fi
+fi
+
+if [ -z "$REPO_INPUT" ]; then
+  echo "[ERROR] No GitHub repository provided. Re-run with: --repo <owner/Nexus-Relay>" >&2
+  exit 1
+fi
+
+case "$REPO_INPUT" in
+  https://github.com/*)
+    REPO_URL="${REPO_INPUT%.git}.git"
+    REPO_SLUG="$(echo "$REPO_INPUT" | sed -E 's#^https://github\.com/([^/]+/[^/]+?)(\.git)?/?$#\1#')"
+    ;;
+  http://*|file://*|javascript:*)
+    echo "[ERROR] Unsafe repository URL scheme. Use https://github.com/<owner>/<repo> or <owner>/<repo>." >&2
+    exit 1
+    ;;
+  */*)
+    REPO_SLUG="${REPO_INPUT%.git}"
+    REPO_URL="https://github.com/${REPO_SLUG}.git"
+    ;;
+  *)
+    echo "[ERROR] Invalid --repo format: '$REPO_INPUT'. Expected <owner>/<repo> or https://github.com/<owner>/<repo>." >&2
+    exit 1
+    ;;
+esac
+
+echo "Repository : $REPO_URL (branch: $BRANCH)"
+echo "Target Dir : $TARGET_DIR"
+
+if [ -d "$TARGET_DIR/.git" ]; then
+  echo "[INFO] Updating existing clone..."
+  git -C "$TARGET_DIR" fetch --all --prune
+  git -C "$TARGET_DIR" checkout "$BRANCH"
+  git -C "$TARGET_DIR" pull --ff-only origin "$BRANCH"
+else
+  if ! git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$TARGET_DIR"; then
+    echo "[WARN] git clone failed. Attempting public ZIP archive fallback..."
+    TMP_REPO_ZIP="$(mktemp -t repo_XXXXXX.zip)"
+    ZIP_URL="https://github.com/${REPO_SLUG}/archive/refs/heads/${BRANCH}.zip"
+    if download_file "$ZIP_URL" "$TMP_REPO_ZIP"; then
+      TMP_REPO_DIR="$(mktemp -d)"
+      unzip -q "$TMP_REPO_ZIP" -d "$TMP_REPO_DIR"
+      FIRST_DIR="$(find "$TMP_REPO_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+      rm -rf "$TARGET_DIR"
+      mv "$FIRST_DIR" "$TARGET_DIR"
+      rm -rf "$TMP_REPO_ZIP" "$TMP_REPO_DIR"
+      echo "[OK] Extracted repository from ZIP archive."
+    else
+      echo "[ERROR] Could not download repo. If private, run: git clone https://<TOKEN>@github.com/${REPO_SLUG}.git \"$TARGET_DIR\"" >&2
+      exit 1
+    fi
+  fi
+fi
+
+cd "$TARGET_DIR"
+if [ ! -f "settings.gradle.kts" ] || [ ! -f "app/build.gradle.kts" ]; then
+  echo "[ERROR] Cloned folder does not contain an Android Gradle project (missing settings.gradle.kts / app/build.gradle.kts)." >&2
+  exit 1
+fi
+
+if [ "$SKIP_BUILD" -eq 1 ]; then
+  echo "[DONE] Hardware scan, installs, and repo sync completed (--skip-build)."
+  exit 0
+fi
+
+echo ""
+echo "============================================================"
+echo " 5/5 Configure & Compile APK"
+echo "============================================================"
+
+echo "sdk.dir=$ANDROID_HOME" > local.properties
+[ ! -f ".env" ] && [ -f ".env.example" ] && cp .env.example .env
+
+if [ ! -f "debug.keystore" ]; then
+  if [ -f "debug.keystore.base64" ] && [ -s "debug.keystore.base64" ]; then
+    tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+    chmod 600 debug.keystore
+    echo "[OK] Restored debug.keystore from debug.keystore.base64"
+  else
+    keytool -genkeypair -v \
+      -keystore debug.keystore \
+      -storepass android \
+      -alias androiddebugkey \
+      -keypass android \
+      -keyalg RSA \
+      -keysize 2048 \
+      -validity 10000 \
+      -dname "CN=Android Debug,O=Android,C=US"
+    chmod 600 debug.keystore
+    echo "[OK] Generated fresh debug.keystore"
+  fi
+fi
+
+GRADLE_VERSION_REQ="9.3.1"
+GRADLE_CMD=""
+if [ -f "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+  chmod +x ./gradlew
+  GRADLE_CMD="./gradlew"
+elif command -v gradle >/dev/null 2>&1; then
+  SYS_VER="$(gradle --version 2>/dev/null | awk '/^Gradle /{print $2; exit}' || true)"
+  SYS_MAJOR="${SYS_VER%%.*}"
+  if [ -n "$SYS_MAJOR" ] && [ "$SYS_MAJOR" -ge 9 ] 2>/dev/null; then
+    GRADLE_CMD="gradle"
+  fi
+fi
+
+if [ -z "$GRADLE_CMD" ]; then
+  GRADLE_DIR="$HOME/.nexusrelay_tools/gradle-$GRADLE_VERSION_REQ"
+  if [ ! -x "$GRADLE_DIR/bin/gradle" ]; then
+    echo "[INFO] Downloading Gradle $GRADLE_VERSION_REQ..."
+    mkdir -p "$HOME/.nexusrelay_tools"
+    TMP_G="$(mktemp -t gradle_XXXXXX.zip)"
+    download_file "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION_REQ}-bin.zip" "$TMP_G"
+    unzip -q "$TMP_G" -d "$HOME/.nexusrelay_tools"
+    rm -f "$TMP_G"
+    chmod +x "$GRADLE_DIR/bin/gradle"
+  fi
+  GRADLE_CMD="$GRADLE_DIR/bin/gradle"
+fi
+
+GRADLE_FLAGS=(
+  ":app:assembleDebug"
+  "--no-daemon"
+  "--stacktrace"
+  "-Dorg.gradle.jvmargs=-Xmx${SAFE_XMX_MB}m -Dfile.encoding=UTF-8"
+  "-Dkotlin.compiler.execution.strategy=in-process"
+)
+
+AAPT2_BIN="$(command -v aapt2 || true)"
+if [ -n "$AAPT2_BIN" ]; then
+  GRADLE_FLAGS+=("-Pandroid.aapt2FromMavenOverride=$AAPT2_BIN")
+  echo "[OK] Using native Termux aapt2: $AAPT2_BIN"
+fi
+
+echo "[INFO] Running: $GRADLE_CMD ${GRADLE_FLAGS[*]}"
+"$GRADLE_CMD" "${GRADLE_FLAGS[@]}"
+
+APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+if [ ! -s "$APK_PATH" ]; then
+  echo "[ERROR] Build finished, but APK not found at: $APK_PATH" >&2
+  exit 1
+fi
+
+APK_SIZE="$(du -h "$APK_PATH" | cut -f1)"
+APK_SHA="$(sha256sum "$APK_PATH" 2>/dev/null | awk '{print $1}' || echo unavailable)"
+
+echo ""
+echo "============================================================"
+echo "[SUCCESS] APK compiled and signed!"
+echo "Path   : $PWD/$APK_PATH"
+echo "Size   : $APK_SIZE"
+echo "SHA256 : $APK_SHA"
+
+FINAL_APK="$PWD/$APK_PATH"
+if [ "$NO_APK_COPY" -ne 1 ] && [ -d "$HOME/storage/downloads" ]; then
+  if cp "$APK_PATH" "$HOME/storage/downloads/NexusRelay-debug.apk" 2>/dev/null; then
+    FINAL_APK="$HOME/storage/downloads/NexusRelay-debug.apk"
+    echo "Copied : $FINAL_APK"
+  fi
+fi
+
+echo ""
+echo "Install command:"
+echo "  termux-open \"$FINAL_APK\""
+echo "Crash diagnostics (after connecting Wireless Debugging / adb):"
+echo "  adb logcat -d -s AndroidRuntime:E *:F | tail -n 80"
+echo "============================================================"

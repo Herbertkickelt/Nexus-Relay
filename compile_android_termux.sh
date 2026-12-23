@@ -96,7 +96,7 @@ install_termux_packages() {
   if [ "$installed" -ne 1 ]; then
     echo "[FEHLER] Konnte Termux-Pakete (${pkgs[*]}) über keinen Mirror laden." >&2
     echo "Tipp: Bitte 'termux-change-repo' ausführen oder kurz zwischen WLAN/Mobilfunk wechseln und erneut starten." >&2
-    exit 1
+    return 1
   fi
 }
 
@@ -111,11 +111,11 @@ resolve_java_env() {
   fi
 
   local candidates=(
-    "$PREFIX_DIR/lib/jvm/java-17-openjdk"
     "$PREFIX_DIR/lib/jvm/java-21-openjdk"
-    "$PREFIX_DIR/opt/openjdk"
-    "$PREFIX_DIR/opt/openjdk-17"
+    "$PREFIX_DIR/lib/jvm/java-17-openjdk"
     "$PREFIX_DIR/opt/openjdk-21"
+    "$PREFIX_DIR/opt/openjdk-17"
+    "$PREFIX_DIR/opt/openjdk"
   )
 
   local d=""
@@ -153,20 +153,27 @@ resolve_java_env || true
 
 MISSING_PKGS=()
 if ! command -v java >/dev/null 2>&1 || ! command -v keytool >/dev/null 2>&1; then
-  MISSING_PKGS+=("openjdk-17")
+  MISSING_PKGS+=("openjdk-21")
 fi
 command -v aapt2 >/dev/null 2>&1 || MISSING_PKGS+=("aapt2")
 command -v wget >/dev/null 2>&1 || MISSING_PKGS+=("wget")
 command -v unzip >/dev/null 2>&1 || MISSING_PKGS+=("unzip")
 
 if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
-  install_termux_packages "${MISSING_PKGS[@]}"
+  if ! install_termux_packages "${MISSING_PKGS[@]}"; then
+    echo "Fallback: versuche Installation mit openjdk-17..."
+    FALLBACK_PKGS=()
+    for p in "${MISSING_PKGS[@]}"; do
+      if [ "$p" = "openjdk-21" ]; then FALLBACK_PKGS+=("openjdk-17"); else FALLBACK_PKGS+=("$p"); fi
+    done
+    install_termux_packages "${FALLBACK_PKGS[@]}"
+  fi
   resolve_java_env || true
 fi
 
 if ! resolve_java_env; then
-  echo "[FEHLER] Java (JDK 17+) konnte nicht gefunden oder aktiviert werden." >&2
-  echo "Tipp: Bitte 'pkg install openjdk-17' prüfen und 'export JAVA_HOME=$PREFIX_DIR/lib/jvm/java-17-openjdk' testen." >&2
+  echo "[FEHLER] Java (JDK 17/21) konnte nicht gefunden oder aktiviert werden." >&2
+  echo "Tipp: Bitte 'pkg install openjdk-21' (oder openjdk-17) prüfen und JAVA_HOME setzen." >&2
   exit 1
 fi
 echo "Nutze JAVA_HOME: $JAVA_HOME"
@@ -230,11 +237,12 @@ if [ ! -x "$SDKMANAGER" ]; then
   rm -rf "$TMP_ZIP" "$TMP_EXTRACT"
 fi
 
-echo "Prüfe Android SDK Lizenzen und Zielplattform (API 36)..."
+echo "Prüfe Android SDK Lizenzen und Zielplattformen (API 36 / 36.1)..."
 yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
 
 REQUIRED_SDK_PKGS=()
 [ -d "$ANDROID_HOME/platforms/android-36" ] || REQUIRED_SDK_PKGS+=("platforms;android-36")
+[ -d "$ANDROID_HOME/platforms/android-36.1" ] || REQUIRED_SDK_PKGS+=("platforms;android-36.1")
 [ -d "$ANDROID_HOME/build-tools/36.0.0" ] || REQUIRED_SDK_PKGS+=("build-tools;36.0.0")
 [ -d "$ANDROID_HOME/platform-tools" ] || REQUIRED_SDK_PKGS+=("platform-tools")
 
