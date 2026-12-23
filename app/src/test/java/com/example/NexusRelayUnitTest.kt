@@ -533,6 +533,8 @@ class NexusRelayUnitTest {
         assertTrue(script.contains("--extract-only"))
         assertTrue(script.contains("--build-only"))
         assertTrue(script.contains("--no-apk-copy"))
+        assertTrue(script.contains("--no-install"))
+        assertTrue(script.contains("NEXUS_NO_INSTALL"))
         assertTrue(script.contains("--target"))
         assertTrue(script.contains("CORE_B64"))
         assertTrue(script.contains("MEDIA_B64"))
@@ -556,20 +558,19 @@ class NexusRelayUnitTest {
     }
 
     @Test
-    fun `github bootstrap script safely injects secrets and rejects placeholders`() {
+    fun `github bootstrap script safely injects repo without embedding tokens`() {
         assertEquals(null, TermuxScriptExporter.sanitizeSecretValue(""))
         assertEquals(null, TermuxScriptExporter.sanitizeSecretValue("MY_GITHUB_TOKEN"))
         assertEquals(null, TermuxScriptExporter.sanitizeSecretValue("YOUR_USER/Nexus-Relay"))
         assertEquals("owner/Nexus-Relay", TermuxScriptExporter.sanitizeSecretValue(" owner/Nexus-Relay\n"))
 
-        val template = "DEFAULT_GITHUB_REPO=''\nDEFAULT_GITHUB_TOKEN=''\n"
+        val template = "DEFAULT_GITHUB_REPO=''\nDEFAULT_REPO_NAME='Nexus-Relay'\n"
         val configured = TermuxScriptExporter.applyGitHubConfigToBootstrapScript(
             rawScript = template,
-            repo = "alice/Nexus-Relay",
-            token = "tok'123"
+            repo = "alice'org/Nexus-Relay"
         )
-        assertTrue(configured.contains("DEFAULT_GITHUB_REPO='alice/Nexus-Relay'"))
-        assertTrue(configured.contains("DEFAULT_GITHUB_TOKEN='tok'\"'\"'123'"))
+        assertTrue(configured.contains("DEFAULT_GITHUB_REPO='alice'\"'\"'org/Nexus-Relay'"))
+        assertTrue(configured.contains("DEFAULT_REPO_NAME='Nexus-Relay'"))
     }
 
     private fun buildTestTarHeader(name: String, size: Long, typeFlag: Byte): ByteArray {

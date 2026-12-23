@@ -27,6 +27,7 @@ env:
   GRADLE_FALLBACK_VERSION: "9.3.1"
   COMPILE_SDK_API: "36.1"
   BUILD_TOOLS_VER: "36.0.0"
+  GITHUB_REPO: ${{ github.repository }}
 
 jobs:
   build:
@@ -93,19 +94,10 @@ jobs:
 
       - name: .env aus .env.example initialisieren
         shell: bash
-        env:
-          GH_REPOSITORY: ${{ github.repository }}
         run: |
           if [ ! -f ".env" ] && [ -f ".env.example" ]; then
             cp .env.example .env
-            if [ -n "${GH_REPOSITORY}" ]; then
-              if grep -q '^GITHUB_REPO=' .env; then
-                sed -i "s|^GITHUB_REPO=.*|GITHUB_REPO=${GH_REPOSITORY}|" .env
-              else
-                printf '\nGITHUB_REPO=%s\n' "${GH_REPOSITORY}" >> .env
-              fi
-            fi
-            echo ".env wurde aus .env.example angelegt (GITHUB_REPO=${GH_REPOSITORY})."
+            echo ".env wurde aus .env.example angelegt (GITHUB_REPO=${GITHUB_REPO:-})."
           fi
 
       - name: Debug-Keystore bereitstellen (Secret → Repo-Base64 → keytool)

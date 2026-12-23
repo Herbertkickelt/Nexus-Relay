@@ -153,16 +153,11 @@ object TermuxScriptExporter {
         val raw = String(bytes, StandardCharsets.UTF_8)
         return applyGitHubConfigToBootstrapScript(
             rawScript = raw,
-            repo = configuredGitHubRepo().orEmpty(),
-            token = configuredGitHubToken().orEmpty()
+            repo = configuredGitHubRepo().orEmpty()
         )
     }
 
     fun configuredGitHubRepo(): String? = sanitizeSecretValue(BuildConfig.GITHUB_REPO)
-
-    fun hasConfiguredGitHubToken(): Boolean = !configuredGitHubToken().isNullOrBlank()
-
-    internal fun configuredGitHubToken(): String? = sanitizeSecretValue(BuildConfig.GITHUB_TOKEN)
 
     internal fun sanitizeSecretValue(raw: String?): String? {
         val cleaned = raw.orEmpty()
@@ -178,14 +173,11 @@ object TermuxScriptExporter {
 
     internal fun applyGitHubConfigToBootstrapScript(
         rawScript: String,
-        repo: String,
-        token: String
+        repo: String
     ): String {
         val safeRepo = sanitizeSecretValue(repo).orEmpty()
-        val safeToken = sanitizeSecretValue(token).orEmpty()
         return rawScript
             .replace("DEFAULT_GITHUB_REPO=''", "DEFAULT_GITHUB_REPO=${toSingleQuotedBash(safeRepo)}")
-            .replace("DEFAULT_GITHUB_TOKEN=''", "DEFAULT_GITHUB_TOKEN=${toSingleQuotedBash(safeToken)}")
     }
 
     private fun toSingleQuotedBash(value: String): String =
@@ -396,6 +388,7 @@ object TermuxScriptExporter {
         appendLine("EXTRACT_ONLY=0")
         appendLine("BUILD_ONLY=0")
         appendLine("NO_APK_COPY=0")
+        appendLine("NO_INSTALL=0")
         appendLine("TARGET_DIR=\"\$PWD\"")
         appendLine()
         appendLine("print_help() {")
@@ -410,6 +403,7 @@ object TermuxScriptExporter {
         appendLine("  --extract-only      Nur Projektdateien entpacken, APK-Build überspringen")
         appendLine("  --build-only        Entpacken überspringen, nur vorhandenen Ordner kompilieren")
         appendLine("  --no-apk-copy       APK nicht zusätzlich in ~/storage/downloads kopieren")
+        appendLine("  --no-install        APK nach dem Build nicht automatisch öffnen/installieren")
         appendLine("  -h, --help          Diese Hilfe anzeigen")
         appendLine("HELP_EOF")
         appendLine("}")
@@ -419,6 +413,7 @@ object TermuxScriptExporter {
         appendLine("    --extract-only) EXTRACT_ONLY=1 ;;")
         appendLine("    --build-only) BUILD_ONLY=1 ;;")
         appendLine("    --no-apk-copy) NO_APK_COPY=1 ;;")
+        appendLine("    --no-install) NO_INSTALL=1 ;;")
         appendLine("    --target)")
         appendLine("      shift")
         appendLine("      if [ \"\$#\" -eq 0 ] || [ -z \"\$1\" ]; then")
@@ -554,6 +549,7 @@ object TermuxScriptExporter {
         appendLine()
         appendLine("echo \"[3/3] Starte automatischen Android-SDK-, aapt2-, Signierungs- & APK-Build...\"")
         appendLine("export NEXUS_NO_APK_COPY=\"\$NO_APK_COPY\"")
+        appendLine("export NEXUS_NO_INSTALL=\"\$NO_INSTALL\"")
         appendLine("bash \"./compile_android_termux.sh\"")
     }
 

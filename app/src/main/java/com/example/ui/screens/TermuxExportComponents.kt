@@ -198,7 +198,6 @@ fun TermuxExportCard(
     }
 
     val configuredRepo = remember { TermuxScriptExporter.configuredGitHubRepo() }
-    val hasConfiguredToken = remember { TermuxScriptExporter.hasConfiguredGitHubToken() }
 
     Card(
         shape = MaterialTheme.shapes.large,
@@ -518,10 +517,9 @@ fun TermuxExportCard(
 
             Text(
                 text = if (configuredRepo != null) {
-                    val tokenHint = if (hasConfiguredToken) " · Token aktiv" else ""
-                    "GitHub-Secret aktiv: $configuredRepo$tokenHint"
+                    "Repo: $configuredRepo · GitHub-Token wird im Termux-Skript abgefragt."
                 } else {
-                    "Tipp: GITHUB_REPO (und optional GITHUB_TOKEN) in AI Studio Secrets eintragen."
+                    "Repo: Nexus-Relay · Token & GitHub-Owner werden im Termux-Skript abgefragt."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant

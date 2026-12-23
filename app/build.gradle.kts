@@ -25,6 +25,12 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    val configuredGithubRepo = ((project.findProperty("GITHUB_REPO") as String?)
+      ?: System.getenv("GITHUB_REPO")
+      ?: "")
+      .replace("\"", "")
+      .trim()
+    buildConfigField("String", "GITHUB_REPO", "\"$configuredGithubRepo\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

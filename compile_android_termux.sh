@@ -178,6 +178,33 @@ if ! resolve_java_env; then
 fi
 echo "Nutze JAVA_HOME: $JAVA_HOME"
 
+# AAPT2 Funktionsprüfung (verhindert späten Abbruch nach Minuten durch fehlende Shared Libs)
+export LD_LIBRARY_PATH="$PREFIX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+AAPT2_REAL="$(command -v aapt2 || true)"
+if [ -z "$AAPT2_REAL" ] || ! "$AAPT2_REAL" version >/dev/null 2>&1; then
+  echo "Hinweis: aapt2 fehlt oder Shared-Libs veraltet – repariere Termux aapt2 & Laufzeitbibliotheken..."
+  install_termux_packages aapt2 libc++ libexpat zlib || true
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get -y --with-new-pkgs upgrade >/dev/null 2>&1 || true
+  fi
+  AAPT2_REAL="$(command -v aapt2 || true)"
+fi
+if [ -z "$AAPT2_REAL" ] || ! "$AAPT2_REAL" version >/dev/null 2>&1; then
+  echo "[FEHLER] Termux aapt2 lässt sich nicht starten ($AAPT2_REAL)." >&2
+  "$AAPT2_REAL" version 2>&1 || true
+  exit 1
+fi
+mkdir -p "$HOME/.nexusrelay_tools"
+AAPT2_WRAPPER="$HOME/.nexusrelay_tools/aapt2_termux_wrapper.sh"
+cat <<AAPT_WRAP_EOF > "$AAPT2_WRAPPER"
+#!/data/data/com.termux/files/usr/bin/sh
+export LD_LIBRARY_PATH="$PREFIX_DIR/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+exec "$AAPT2_REAL" "\$@"
+AAPT_WRAP_EOF
+chmod +x "$AAPT2_WRAPPER"
+"$AAPT2_WRAPPER" version
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
+
 # 2. Shared-Storage (/sdcard, /storage, ~/storage/downloads) umgehen, da FUSE File-Locks & chmod blockiert
 WORK_DIR="$ORIG_DIR"
 USE_NATIVE_MIRROR=0
@@ -303,10 +330,12 @@ if [ ! -f "debug.keystore" ]; then
 fi
 
 # 7. Natives Termux-aapt2 einbinden (verhindert x86_64 Exec-Format-Error auf ARM64)
-AAPT2_BIN="$(command -v aapt2 || true)"
+AAPT2_BIN="${AAPT2_WRAPPER:-$(command -v aapt2 || true)}"
 GRADLE_FLAGS=(
   "assembleDebug"
   "--no-daemon"
+  "--no-configuration-cache"
+  "--max-workers=2"
   "--stacktrace"
 )
 if [ -n "$AAPT2_BIN" ]; then
@@ -334,6 +363,7 @@ if [ -r /proc/meminfo ]; then
 fi
 GRADLE_FLAGS+=(
   "-Dorg.gradle.jvmargs=-Xmx${SAFE_XMX_MB}m -Dfile.encoding=UTF-8"
+  "-Dorg.gradle.workers.max=2"
   "-Dkotlin.compiler.execution.strategy=in-process"
 )
 
@@ -369,5 +399,19 @@ if [ "${NEXUS_NO_APK_COPY:-0}" -ne 1 ] && [ -d "$HOME/storage/downloads" ]; then
 fi
 FINAL_APK_HINT="$ORIG_DIR/NexusRelay-debug.apk"
 [ -f "$FINAL_APK_HINT" ] || FINAL_APK_HINT="$PWD/$APK_PATH"
+if [ "${NEXUS_NO_APK_COPY:-0}" -ne 1 ] && [ -f "$HOME/storage/downloads/NexusRelay-debug.apk" ]; then
+  FINAL_APK_HINT="$HOME/storage/downloads/NexusRelay-debug.apk"
+fi
+
+if [ "${NEXUS_NO_INSTALL:-0}" -ne 1 ]; then
+  if command -v adb >/dev/null 2>&1 && adb get-state 2>/dev/null | grep -q '^device$'; then
+    echo "Installiere APK automatisch über adb..."
+    adb install -r "$APK_PATH" || true
+  elif command -v termux-open >/dev/null 2>&1; then
+    echo "Starte Android-Paketinstallation über termux-open..."
+    termux-open "$FINAL_APK_HINT" || true
+  fi
+fi
+
 echo "Installieren über Dateimanager oder: termux-open \"$FINAL_APK_HINT\""
 echo "================================================="

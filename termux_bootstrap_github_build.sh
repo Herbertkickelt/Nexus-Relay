@@ -2,11 +2,11 @@
 set -euo pipefail
 
 # ==============================================================================
-# NexusRelay – Vollautomatisches Termux Hardware/Software-Scan, GitHub-Sync & APK-Build Skript
+# NexusRelay – Vollautomatisches Termux Setup, GitHub-Sync, Build & APK-Install
 # ==============================================================================
 
 DEFAULT_GITHUB_REPO=''
-DEFAULT_GITHUB_TOKEN=''
+DEFAULT_REPO_NAME='Nexus-Relay'
 
 REPO_INPUT=""
 TOKEN_INPUT=""
@@ -16,9 +16,11 @@ CONFIG_DIR="$HOME/.config/nexusrelay"
 CONFIG_FILE="$CONFIG_DIR/github.env"
 NO_APK_COPY=0
 NO_INSTALL=0
+NO_SAVE_TOKEN=0
 SKIP_BUILD=0
 BUILD_RELEASE=0
 SYNC_SECRETS=0
+FAST_APK=0
 ASKPASS_SCRIPT=""
 
 cleanup_askpass() {
@@ -36,12 +38,14 @@ Usage:
 
 Options:
   --repo <owner/repo|url>  GitHub repository (auto-detected if omitted)
-  --token <pat>            GitHub token for private repos (optional)
+  --token <pat>            GitHub token (prompted securely if omitted)
   --branch <name>          Git branch to clone/pull (default: main)
   --dir <path>             Native Termux target folder (default: ~/Nexus-Relay)
+  --fast-apk               Download latest GitHub Actions APK artifact if available
   --release                Also compile release APK/AAB if upload keystore + passwords exist
   --sync-secrets           Push keystore secrets to GitHub Actions via gh CLI
   --skip-build             Only scan hardware, install dependencies, and sync repo
+  --no-save-token          Do not save prompted token in ~/.config/nexusrelay/github.env
   --no-apk-copy            Do not copy built APK to ~/storage/downloads
   --no-install             Do not automatically open/install the built APK
   -h, --help               Show this help message
@@ -70,9 +74,11 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -gt 0 ] && [ -n "$1" ] || { echo "[ERROR] --dir requires a path." >&2; exit 1; }
       TARGET_DIR="$1"
       ;;
+    --fast-apk) FAST_APK=1 ;;
     --release) BUILD_RELEASE=1 ;;
     --sync-secrets) SYNC_SECRETS=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
+    --no-save-token) NO_SAVE_TOKEN=1 ;;
     --no-apk-copy) NO_APK_COPY=1 ;;
     --no-install) NO_INSTALL=1 ;;
     -h|--help)
@@ -121,7 +127,7 @@ if [ -r /proc/meminfo ]; then
   MEM_AVAIL_MB=$((AVAIL_KB / 1024))
 fi
 
-FREE_MB="$(df -Pm "$HOME" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+FREE_MB="$(df -k "$HOME" 2>/dev/null | awk 'END {if ($4 ~ /^[0-9]+$/) print int($4/1024); else print 0}' || echo 0)"
 
 if [ "$MEM_MB" -le 4500 ]; then
   SAFE_XMX_MB=1536
@@ -276,6 +282,7 @@ check_cmd_pkg gzip gzip
 check_cmd_pkg base64 coreutils
 check_cmd_pkg find findutils
 check_cmd_pkg aapt2 aapt2
+check_cmd_pkg gh gh
 
 resolve_java_env || true
 JAVA_NEEDED=0
@@ -287,7 +294,14 @@ else
 fi
 
 if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
-  install_termux_packages "${MISSING_PKGS[@]}"
+  install_termux_packages "${MISSING_PKGS[@]}" || {
+    # Retry without optional gh if mirror lacks gh
+    CORE_PKGS=()
+    for p in "${MISSING_PKGS[@]}"; do
+      [ "$p" = "gh" ] || CORE_PKGS+=("$p")
+    done
+    [ "${#CORE_PKGS[@]}" -gt 0 ] && install_termux_packages "${CORE_PKGS[@]}"
+  }
 fi
 
 if [ "$JAVA_NEEDED" -eq 1 ]; then
@@ -301,20 +315,41 @@ if ! resolve_java_env; then
 fi
 echo "[OK] JAVA_HOME=$JAVA_HOME"
 
-# Optional tools: adb (android-tools) + GitHub CLI (gh)
+# AAPT2 pre-flight verification & wrapper (fixes Aapt2Daemon unexpected exit on Termux)
+export LD_LIBRARY_PATH="$PREFIX_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+AAPT2_REAL="$(command -v aapt2 || true)"
+if [ -z "$AAPT2_REAL" ] || ! "$AAPT2_REAL" version >/dev/null 2>&1; then
+  echo "[INFO] Repairing Termux aapt2 and runtime libraries..."
+  install_termux_packages aapt2 libc++ libexpat zlib || true
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get -y --with-new-pkgs upgrade >/dev/null 2>&1 || true
+  fi
+  AAPT2_REAL="$(command -v aapt2 || true)"
+fi
+if [ -z "$AAPT2_REAL" ] || ! "$AAPT2_REAL" version >/dev/null 2>&1; then
+  echo "[ERROR] Termux aapt2 failed to start ($AAPT2_REAL):" >&2
+  "$AAPT2_REAL" version 2>&1 || true
+  exit 1
+fi
+mkdir -p "$HOME/.nexusrelay_tools"
+AAPT2_WRAPPER="$HOME/.nexusrelay_tools/aapt2_termux_wrapper.sh"
+cat <<AAPT_WRAP_EOF > "$AAPT2_WRAPPER"
+#!/data/data/com.termux/files/usr/bin/sh
+export LD_LIBRARY_PATH="$PREFIX_DIR/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+exec "$AAPT2_REAL" "\$@"
+AAPT_WRAP_EOF
+chmod +x "$AAPT2_WRAPPER"
+echo "[OK] aapt2 verified: $("$AAPT2_WRAPPER" version 2>&1 | head -n 1)"
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
+
 if ! command -v adb >/dev/null 2>&1; then
   echo "  [OPTIONAL] Installing android-tools..."
   install_termux_packages android-tools || echo "[WARN] Optional android-tools skipped."
 fi
-if [ "$SYNC_SECRETS" -eq 1 ] && ! command -v gh >/dev/null 2>&1; then
-  echo "  [OPTIONAL] Installing GitHub CLI (gh) for secret sync..."
-  install_termux_packages gh || echo "[WARN] Optional gh CLI skipped."
-fi
 
-# Ensure Termux shared Downloads directory exists if storage permission was granted or interactive
 if [ "$NO_APK_COPY" -ne 1 ] && [ ! -d "$HOME/storage/downloads" ] && command -v termux-setup-storage >/dev/null 2>&1; then
   if [ -t 0 ]; then
-    echo "[INFO] Setting up Termux storage link (grant permission if Android prompts)..."
+    echo "[INFO] Setting up Termux storage link..."
     termux-setup-storage || true
     sleep 1
   fi
@@ -397,11 +432,22 @@ read_dotenv_var() {
 }
 
 EFFECTIVE_TOKEN="${TOKEN_INPUT:-${GITHUB_TOKEN:-$(read_dotenv_var GITHUB_TOKEN || true)}}"
-if [ -z "$EFFECTIVE_TOKEN" ] && [ -n "$DEFAULT_GITHUB_TOKEN" ]; then
-  EFFECTIVE_TOKEN="$DEFAULT_GITHUB_TOKEN"
-fi
 if [ -z "$EFFECTIVE_TOKEN" ] && command -v gh >/dev/null 2>&1; then
   EFFECTIVE_TOKEN="$(gh auth token 2>/dev/null || true)"
+fi
+
+TOKEN_PROMPTED=0
+if [ -z "$EFFECTIVE_TOKEN" ] && [ -t 0 ]; then
+  read -rs -p "GitHub Token einfügen (versteckt; Enter überspringt für öffentliches Repo): " EFFECTIVE_TOKEN
+  echo ""
+  TOKEN_PROMPTED=1
+fi
+
+# Authenticate gh CLI automatically if a token was supplied
+if [ -n "$EFFECTIVE_TOKEN" ] && command -v gh >/dev/null 2>&1; then
+  if ! gh auth status >/dev/null 2>&1; then
+    printf '%s\n' "$EFFECTIVE_TOKEN" | gh auth login --with-token >/dev/null 2>&1 || true
+  fi
 fi
 
 if [ -z "$REPO_INPUT" ]; then
@@ -421,16 +467,33 @@ if [ -z "$REPO_INPUT" ] && command -v gh >/dev/null 2>&1; then
 fi
 if [ -z "$REPO_INPUT" ] && [ -n "$EFFECTIVE_TOKEN" ] && command -v curl >/dev/null 2>&1; then
   REPO_INPUT="$(curl -fsSL -H "Authorization: Bearer $EFFECTIVE_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/user/repos?per_page=100&sort=updated" 2>/dev/null | grep -oE '"full_name"[[:space:]]*:[[:space:]]*"[^"]+"' | cut -d'"' -f4 | grep -iE 'nexus[-_]?relay' | head -n 1 || true)"
+  if [ -z "$REPO_INPUT" ]; then
+    GH_LOGIN="$(curl -fsSL -H "Authorization: Bearer $EFFECTIVE_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/user" 2>/dev/null | grep -oE '"login"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | cut -d'"' -f4 || true)"
+    if [ -n "$GH_LOGIN" ]; then
+      REPO_INPUT="${GH_LOGIN}/${DEFAULT_REPO_NAME}"
+    fi
+  fi
+fi
+
+# Fallback: if offline/no GitHub repo found yet, check if All-in-One bundle exists locally in Downloads
+if [ -z "$REPO_INPUT" ] && [ -f "$HOME/storage/downloads/nexusrelay_all_in_one.sh" ]; then
+  echo "[INFO] Nutze lokales All-in-One-Paket: $HOME/storage/downloads/nexusrelay_all_in_one.sh"
+  mkdir -p "$TARGET_DIR"
+  EXTRA_FLAGS=()
+  [ "$NO_APK_COPY" -eq 1 ] && EXTRA_FLAGS+=("--no-apk-copy")
+  [ "$NO_INSTALL" -eq 1 ] && EXTRA_FLAGS+=("--no-install")
+  bash "$HOME/storage/downloads/nexusrelay_all_in_one.sh" --target "$TARGET_DIR" "${EXTRA_FLAGS[@]}"
+  exit 0
 fi
 
 if [ -z "$REPO_INPUT" ]; then
   if [ -t 0 ]; then
-    read -r -p "Enter GitHub repo (e.g. yourusername/Nexus-Relay or full HTTPS URL): " REPO_INPUT
+    read -r -p "GitHub-Benutzername (für ${DEFAULT_REPO_NAME}) oder owner/repo eingeben: " REPO_INPUT
   fi
 fi
 
 if [ -z "$REPO_INPUT" ]; then
-  echo "[ERROR] No GitHub repository found automatically. Pass --repo <owner/Nexus-Relay> or set GITHUB_REPO in AI Studio Secrets." >&2
+  echo "[ERROR] No GitHub repository found. Enter your token or GitHub username." >&2
   exit 1
 fi
 
@@ -452,19 +515,59 @@ case "$REPO_INPUT" in
     REPO_URL="https://github.com/${REPO_SLUG}.git"
     ;;
   *)
-    echo "[ERROR] Invalid --repo format: '$REPO_INPUT'. Expected <owner>/<repo> or https://github.com/<owner>/<repo>." >&2
-    exit 1
+    if [ "$REPO_INPUT" = "$DEFAULT_REPO_NAME" ]; then
+      echo "[ERROR] Bitte GitHub-Benutzernamen (z. B. benutzername/${DEFAULT_REPO_NAME}) angeben." >&2
+      exit 1
+    fi
+    REPO_SLUG="${REPO_INPUT}/${DEFAULT_REPO_NAME}"
+    REPO_URL="https://github.com/${REPO_SLUG}.git"
     ;;
 esac
 
-# Cache detected repository slug locally so future runs need zero prompts
+# Cache detected repository slug (and token unless --no-save-token) locally for 0-prompt future runs
 mkdir -p "$CONFIG_DIR"
 chmod 700 "$CONFIG_DIR"
-printf 'GITHUB_REPO=%s\n' "$REPO_SLUG" > "$CONFIG_FILE"
+{
+  printf 'GITHUB_REPO=%s\n' "$REPO_SLUG"
+  if [ -n "$EFFECTIVE_TOKEN" ] && [ "$NO_SAVE_TOKEN" -ne 1 ]; then
+    SAVE_TOK="j"
+    if [ "$TOKEN_PROMPTED" -eq 1 ] && [ -t 0 ]; then
+      read -r -p "Token lokal in $CONFIG_FILE (chmod 600) für vollautomatische künftige Läufe merken? [J/n]: " SAVE_TOK
+      SAVE_TOK="${SAVE_TOK:-j}"
+    fi
+    case "$SAVE_TOK" in
+      j|J|y|Y|yes|YES) printf 'GITHUB_TOKEN=%s\n' "$EFFECTIVE_TOKEN" ;;
+    esac
+  fi
+} > "$CONFIG_FILE"
 chmod 600 "$CONFIG_FILE"
 
 echo "Repository : $REPO_SLUG (branch: $BRANCH)"
 echo "Target Dir : $TARGET_DIR"
+
+# Optional fast mode: grab prebuilt APK directly from latest green GitHub Actions run
+if [ "$FAST_APK" -eq 1 ] && command -v gh >/dev/null 2>&1; then
+  DL_DIR="$HOME/storage/downloads"
+  [ -d "$DL_DIR" ] || DL_DIR="$HOME"
+  RUN_ID="$(gh run list --repo "$REPO_SLUG" --status success --limit 1 --json databaseId -q '.[0].databaseId' 2>/dev/null || true)"
+  if [ -n "$RUN_ID" ]; then
+    TMP_ART_DIR="$(mktemp -d)"
+    if gh run download "$RUN_ID" --repo "$REPO_SLUG" -n "NexusRelay-debug-apk" -D "$TMP_ART_DIR" 2>/dev/null; then
+      FOUND_APK="$(find "$TMP_ART_DIR" -name '*.apk' -type f | head -n 1 || true)"
+      if [ -n "$FOUND_APK" ] && [ -s "$FOUND_APK" ]; then
+        cp "$FOUND_APK" "$DL_DIR/NexusRelay-debug.apk"
+        rm -rf "$TMP_ART_DIR"
+        echo "[SUCCESS] GitHub Actions APK geladen: $DL_DIR/NexusRelay-debug.apk"
+        if [ "$NO_INSTALL" -ne 1 ] && command -v termux-open >/dev/null 2>&1; then
+          termux-open "$DL_DIR/NexusRelay-debug.apk" || true
+        fi
+        exit 0
+      fi
+    fi
+    rm -rf "$TMP_ART_DIR"
+  fi
+  echo "[INFO] Kein fertiges GitHub-Artefakt gefunden – kompiliere direkt in Termux..."
+fi
 
 if [ -n "$EFFECTIVE_TOKEN" ]; then
   ASKPASS_SCRIPT="$(mktemp -t gh_askpass_XXXXXX.sh)"
@@ -540,9 +643,6 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties
 if [ ! -f ".env" ] && [ -f ".env.example" ]; then
   cp .env.example .env
 fi
-if [ -f ".env" ] && grep -q '^GITHUB_REPO=' .env; then
-  sed -i "s|^GITHUB_REPO=.*|GITHUB_REPO=${REPO_SLUG}|" .env
-fi
 
 if [ ! -f "debug.keystore" ]; then
   if [ -f "debug.keystore.base64" ] && [ -s "debug.keystore.base64" ]; then
@@ -614,17 +714,21 @@ fi
 GRADLE_FLAGS=(
   "${GRADLE_TASKS[@]}"
   "--no-daemon"
+  "--no-configuration-cache"
+  "--max-workers=2"
   "--stacktrace"
   "-Dorg.gradle.jvmargs=-Xmx${SAFE_XMX_MB}m -Dfile.encoding=UTF-8"
+  "-Dorg.gradle.workers.max=2"
   "-Dkotlin.compiler.execution.strategy=in-process"
 )
 
-AAPT2_BIN="$(command -v aapt2 || true)"
+AAPT2_BIN="${AAPT2_WRAPPER:-$(command -v aapt2 || true)}"
 if [ -n "$AAPT2_BIN" ]; then
   GRADLE_FLAGS+=("-Pandroid.aapt2FromMavenOverride=$AAPT2_BIN")
   echo "[OK] Using native Termux aapt2: $AAPT2_BIN"
 fi
 
+export GITHUB_REPO="$REPO_SLUG"
 echo "[INFO] Running: $GRADLE_CMD ${GRADLE_FLAGS[*]}"
 "$GRADLE_CMD" "${GRADLE_FLAGS[@]}"
 
