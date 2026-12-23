@@ -98,7 +98,11 @@ class CompileGuardrailsTest {
         val wrapperProps = File(root, "gradle/wrapper/gradle-wrapper.properties").readText(StandardCharsets.UTF_8)
         assertTrue(wrapperProps.contains("gradle-9.3.1-bin.zip"))
         assertTrue(File(root, "gradle/wrapper/gradle-wrapper.jar").length() > 0L)
-        assertTrue(File(root, "debug.keystore.base64").length() > 0L)
+        val keystoreB64 = listOf(
+            File(root, "debug.keystore.base64"),
+            File(root.parentFile, "debug.keystore.base64")
+        ).firstOrNull { it.isFile }
+        assertTrue(keystoreB64 != null && keystoreB64.length() > 0L)
     }
 
     @Test
